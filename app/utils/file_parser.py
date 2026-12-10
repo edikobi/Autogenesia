@@ -1,6 +1,7 @@
 import os
+import base64
 import logging
-from typing import List, Dict, Optional, Tuple
+from typing import List, Optional, Tuple
 from dataclasses import dataclass
 
 # Импорты для обработки файлов
@@ -21,8 +22,38 @@ except ImportError:
 
 from config.settings import cfg
 from app.utils.token_counter import TokenCounter
+from app.utils.file_types import FileTypeDetector
 
 logger = logging.getLogger(__name__)
+
+
+def build_image_data_url(path: str) -> Optional[str]:
+    """Build a base64 data URL only for OpenAI-supported raster MIME types.
+
+    The authoritative gate is ``FileTypeDetector().is_openai_supported_image``.
+    When the detected MIME is ``"image/svg+xml"``, ``"other"``,
+    ``"application/octet-stream"`` or anything else not in
+    ``OPENAI_VISION_MIMES``, ``None`` is returned — no fabricated MIME is
+    produced. Valid rasters keep the ``data:{mime};base64,{b64}`` shape.
+    Never raises.
+    """
+    try:
+        detector = FileTypeDetector()
+        mime = detector.detect(path)
+        if not detector.is_openai_supported_image(mime):
+            logger.debug(
+                f"build_image_data_url: format not supported by OpenAI Vision ({mime!r}) for {path}"
+            )
+            return None
+        with open(path, "rb") as f:
+            raw = f.read()
+        b64 = base64.b64encode(raw).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    except Exception as e:
+        logger.debug(f"build_image_data_url failed for {path}: {e}")
+        return None
+
+
 
 @dataclass
 class ParsedFile:
@@ -31,13 +62,15 @@ class ParsedFile:
     tokens: int
     file_type: str
     error: Optional[str] = None
+    image_data_url: Optional[str] = None
+
 
 class FileParser:
     """
     Утилита для чтения и конвертации пользовательских файлов в текст.
-    Поддерживает: .txt, .py (и прочий код), .pdf, .docx, .xlsx, .csv.
+    Поддерживает: .txt, .py (и прочий код), .pdf, .docx, .xlsx, .csv, изображения.
     """
-    
+
     def __init__(self):
         self.token_counter = TokenCounter()
         self.max_tokens = cfg.MAX_USER_FILES_TOKENS  # 55000
@@ -50,28 +83,51 @@ class FileParser:
         parsed_files = []
         total_tokens = 0
         warning_msg = None
+        detector = FileTypeDetector()
 
         for path in file_paths:
             if not os.path.exists(path):
                 logger.warning(f"File not found: {path}")
                 continue
-                
+
             try:
+                file_type = detector.detect(path)
+
+                # Image branch fires only for OpenAI-supported rasters;
+                # unsupported types (e.g. .svg) fall through to text extraction.
+                if detector.is_openai_supported_image(file_type):
+                    data_url = build_image_data_url(path)
+                    basename = os.path.basename(path)
+                    if data_url is None:
+                        marker = (
+                            f"[Прикреплённое изображение: {basename}] "
+                            f"(формат не поддерживается OpenAI Vision)"
+                        )
+                    else:
+                        marker = f"[Прикреплённое изображение: {basename}]"
+                    parsed_files.append(ParsedFile(
+                        filename=basename,
+                        content=marker,
+                        tokens=0,
+                        file_type="image",
+                        image_data_url=data_url,
+                    ))
+                    continue
+
                 # 1. Извлекаем текст
                 content, file_type = self._read_file_content(path)
-                
+
                 if not content:
                     logger.warning(f"Empty content or unsupported file: {path}")
                     continue
 
                 # 2. Считаем токены
                 tokens = self.token_counter.count(content)
-                
+
                 # 3. Проверяем лимит (накопительно)
                 if total_tokens + tokens > self.max_tokens:
                     remaining = self.max_tokens - total_tokens
                     if remaining > 100:
-                        # Обрезаем последний файл, чтобы влезть
                         content = self._truncate_content(content, remaining)
                         tokens = remaining
                         parsed_files.append(ParsedFile(
@@ -83,9 +139,9 @@ class FileParser:
                         warning_msg = f"Лимит токенов ({self.max_tokens}) превышен. Файл '{os.path.basename(path)}' был обрезан, остальные пропущены."
                     else:
                         warning_msg = f"Лимит токенов ({self.max_tokens}) превышен. Файл '{os.path.basename(path)}' и последующие пропущены."
-                    
-                    break # Прерываем цикл, так как лимит достигнут
-                
+
+                    break
+
                 parsed_files.append(ParsedFile(
                     filename=os.path.basename(path),
                     content=content,
@@ -93,7 +149,7 @@ class FileParser:
                     file_type=file_type
                 ))
                 total_tokens += tokens
-                
+
             except Exception as e:
                 logger.error(f"Error parsing file {path}: {e}")
                 parsed_files.append(ParsedFile(
@@ -108,8 +164,19 @@ class FileParser:
 
     def _read_file_content(self, path: str) -> Tuple[str, str]:
         """Определяет тип файла и вызывает соответствующий парсер"""
+        # Only supported rasters use the image branch here; unsupported images
+        # (e.g. .svg) fall through to text dispatch, preserving XML source text.
+        try:
+            detector = FileTypeDetector()
+            file_type = detector.detect(path)
+            if detector.is_openai_supported_image(file_type):
+                basename = os.path.basename(path)
+                return f"[Прикреплённое изображение: {basename}]", "image"
+        except Exception:
+            pass
+
         ext = os.path.splitext(path)[1].lower()
-        
+
         if ext == '.pdf':
             return self._read_pdf(path), 'pdf'
         elif ext in ['.docx', '.doc']:
@@ -119,7 +186,6 @@ class FileParser:
         elif ext == '.csv':
             return self._read_csv(path), 'csv'
         else:
-            # Пытаемся читать как текст (код, txt, md, json и т.д.)
             return self._read_text(path), 'text'
 
     def _read_text(self, path: str) -> str:
@@ -127,7 +193,6 @@ class FileParser:
             with open(path, 'r', encoding='utf-8') as f:
                 return f.read()
         except UnicodeDecodeError:
-            # Fallback для других кодировок
             try:
                 with open(path, 'r', encoding='cp1251') as f:
                     return f.read()
@@ -160,12 +225,10 @@ class FileParser:
         if not pd:
             return "[Error: pandas library not installed]"
         try:
-            # Читаем все листы
             dfs = pd.read_excel(path, sheet_name=None)
             text_parts = []
             for sheet_name, df in dfs.items():
                 text_parts.append(f"Sheet: {sheet_name}")
-                # Конвертируем в Markdown таблицу
                 text_parts.append(df.to_markdown(index=False))
             return "\n\n".join(text_parts)
         except Exception as e:
@@ -182,6 +245,5 @@ class FileParser:
 
     def _truncate_content(self, content: str, max_tokens: int) -> str:
         """Грубая обрезка по символам (примерно 1 токен = 4 символа)"""
-        # Точный подсчет дорог, поэтому режем с запасом и проверяем
         chars_limit = max_tokens * 4
         return content[:chars_limit]

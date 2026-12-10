@@ -768,10 +768,16 @@ class Config:
 
         # 1. First: Search PROVIDER_KEYS via PROVIDER_MODELS (ordered by preference)
         try:
-            from config.provider_models import PROVIDER_MODELS
+            from config.provider_models import get_provider_models
 
             meta_keys = {"reasoning_effort", "disabled_providers", "provider_entry_order", "selected_agent_provider"}
             disabled = PROVIDER_KEYS.get("disabled_providers", [])
+
+            def _provider_models(provider_name: str):
+                try:
+                    return get_provider_models(provider_name)
+                except Exception:
+                    return []
 
             # Build ordered provider list: preferred first, then other available
             ordered_providers = []
@@ -789,7 +795,7 @@ class Config:
 
             for provider in ordered_providers:
                 keys_config = PROVIDER_KEYS[provider]
-                provider_models = PROVIDER_MODELS.get(provider, [])
+                provider_models = _provider_models(provider)
                 stripped_model = cls._compute_stripped_model(model_name, provider)
 
                 for model_id, _display_name, _description in provider_models:
@@ -861,12 +867,27 @@ class Config:
 
         OpenRouter and RouterAI are intentionally exempt from prefix stripping
         because they require the full 'vendor/model' format per their API rules.
+        For a provider with an overlay ``strip_vendor_prefix`` flag, that boolean
+        is used instead of the default. ``provider_name`` may be a custom name;
+        comparison is case-insensitive.
         """
-        pn_lower = provider_name.lower()
-        # OpenRouter/RouterAI require prefixed model ids — keep them unchanged
+        pn_lower = (provider_name or "").lower()
+
+        # Overlay override flag takes precedence when present.
+        try:
+            from config.provider_models import get_provider_flags
+            flags = get_provider_flags(provider_name)
+            if "strip_vendor_prefix" in flags:
+                if bool(flags.get("strip_vendor_prefix")):
+                    if "/" in model_name:
+                        return model_name.split("/", 1)[1]
+                    return model_name
+                return model_name
+        except Exception:
+            pass
+
         if "openrouter" in pn_lower or "routerai" in pn_lower:
             return model_name
-        # Direct providers: strip leading "vendor/" prefix
         if "/" in model_name:
             return model_name.split("/", 1)[1]
         return model_name
@@ -1008,6 +1029,67 @@ class Config:
         cls.save_provider_keys(keys)
 
     @classmethod
+    def add_provider(cls, name: str, api_key: str, base_url: str) -> bool:
+        """Add a custom provider (persist key + overlay registration). Never raises."""
+        meta_keys = {"reasoning_effort", "disabled_providers",
+                     "provider_entry_order", "selected_agent_provider"}
+        try:
+            if not name or name in meta_keys:
+                return False
+            keys = cls.get_provider_keys()
+            existing = keys.get(name)
+            if isinstance(existing, dict) and existing.get("api_key"):
+                return False
+            # Re-adding a previously disabled provider must make it usable:
+            # drop the name from ``disabled_providers`` in the SAME persisted
+            # write as the new key entry (before/while the key entry is added).
+            disabled = keys.get("disabled_providers")
+            if isinstance(disabled, list) and name in disabled:
+                keys["disabled_providers"] = [p for p in disabled if p != name]
+            keys[name] = {"api_key": api_key or "", "base_url": base_url or ""}
+            cls.save_provider_keys(keys)
+        except Exception:
+            return False
+        try:
+            from config.provider_models import add_user_provider as _add_user_provider
+            _add_user_provider(name, base_url or "")
+        except Exception:
+            pass
+        try:
+            cls.record_provider_entry(name)
+        except Exception:
+            pass
+        return True
+
+    @classmethod
+    def remove_provider(cls, name: str) -> bool:
+        """Remove a provider entirely (keys, disabled, order, overlay). Never raises."""
+        if not name:
+            return False
+        try:
+            keys = cls.get_provider_keys()
+            keys.pop(name, None)
+            disabled = keys.get("disabled_providers", [])
+            if name in disabled:
+                disabled = [p for p in disabled if p != name]
+                keys["disabled_providers"] = disabled
+            order = keys.get("provider_entry_order", [])
+            if name in order:
+                order = [p for p in order if p != name]
+                keys["provider_entry_order"] = order
+            if keys.get("selected_agent_provider") == name:
+                keys.pop("selected_agent_provider", None)
+            cls.save_provider_keys(keys)
+        except Exception:
+            return False
+        try:
+            from config.provider_models import remove_user_provider as _remove_user_provider
+            _remove_user_provider(name)
+        except Exception:
+            pass
+        return True
+
+    @classmethod
     def resolve_provider_for_model(cls, model_id: str, preferred: Optional[str] = None) -> Optional[str]:
         """Resolve which provider owns a model_id, for migration of legacy settings.
 
@@ -1034,7 +1116,7 @@ class Config:
         if not model_id:
             return None
         try:
-            from config.provider_models import PROVIDER_MODELS
+            from config.provider_models import get_provider_models
         except ImportError:
             return None
 
@@ -1043,7 +1125,11 @@ class Config:
         disabled = PROVIDER_KEYS.get("disabled_providers", [])
 
         def _provider_has_model(provider: str) -> bool:
-            for m_id, _n, _d in PROVIDER_MODELS.get(provider, []):
+            try:
+                models = get_provider_models(provider)
+            except Exception:
+                models = []
+            for m_id, _n, _d in models:
                 if cls.normalize_model_id(m_id) == cls.normalize_model_id(model_id):
                     return True
             return False
@@ -1121,6 +1207,7 @@ class Config:
     @classmethod
     def get_test_model_for_provider(cls, provider: str) -> str:
         """Return a cheap/fast model ID for the given provider for key validation."""
+        from config.provider_models import get_provider_models
         CHEAP_MODELS = {
             "openrouter": "google/gemini-2.0-flash-001",
             "routerai": "google/gemini-2.0-flash-001",
@@ -1131,8 +1218,10 @@ class Config:
         }
         if provider in CHEAP_MODELS:
             return CHEAP_MODELS[provider]
-        from config.provider_models import PROVIDER_MODELS
-        models = PROVIDER_MODELS.get(provider, [])
+        try:
+            models = get_provider_models(provider)
+        except Exception:
+            models = []
         if models:
             return models[0][0]
         return "deepseek-chat"

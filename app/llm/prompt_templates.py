@@ -1070,10 +1070,10 @@ def _build_adaptive_block_glm_5_2_agent() -> str:
     prompt_parts.append("   - `**Task:** one‑sentence summary`")
     prompt_parts.append("")
     prompt_parts.append("3. For each file, use this EXACT structure:")
-    prompt_parts.append("   - `### FILE: \`path/to/file.ext\``")
+    prompt_parts.append(r"   - `### FILE: \`path/to/file.ext\``")
     prompt_parts.append("   - `**Operation:** [MODIFY | CREATE]`")
     prompt_parts.append("   - `**Language:** [Python | JavaScript | ...]`")
-    prompt_parts.append("   - If CREATE: `**Create folders:** \`path/to/\`` (if needed)")
+    prompt_parts.append(r"   - If CREATE: `**Create folders:** \`path/to/\`` (if needed)")
     prompt_parts.append("   - `**File-level imports to ADD:**` (or `None`)")
     prompt_parts.append("   - Then one or more `#### ACTION:` blocks with:")
     prompt_parts.append("       * `**Target:** <ClassName.method_name>`")
@@ -3880,6 +3880,11 @@ def format_prefilter_prompt(
     }
 
 
+# Backward-compatible alias for the historically referenced misspelled name.
+format_pre_filter_prompt = format_prefilter_prompt
+
+
+
 def format_orchestrator_prompt_ask(
     user_query: str,
     selected_chunks: str = "",  # DEPRECATED: Kept for backward compatibility, not used in system prompt
@@ -5753,7 +5758,7 @@ def _build_code_generator_system_prompt_agent() -> str:
     prompt_parts.append("")
     prompt_parts.append("• **Handling missing details:** If the instruction lacks some specifics, you may fill them in based on the context, but only what is needed to complete the task.")    
     prompt_parts.append("")
-    prompt_parts.append("• **Deletions:** If the instruction asks to remove code, replace the targeted code with a commented‑out version using the language's comment syntax. Select a mode that allows replacing specific lines (e.g., DIFF_REPLACE or REPLACE_IN_METHOD) to accomplish this. This implements the delete policy.")    
+    prompt_parts.append("• **Deletions:** If the instruction asks to remove code, replace the targeted code with a commented‑out version using the language's comment syntax. Select a mode that allows replacing specific lines (DIFF_REPLACE for non-Python, PY REPLACE IN METHOD/FUNCTION for Python) to accomplish this. This implements the delete policy.")    
     prompt_parts.append("")
     
     prompt_parts.append("```")
@@ -5763,6 +5768,11 @@ def _build_code_generator_system_prompt_agent() -> str:
     prompt_parts.append("TARGET_CLASS: ClassName (if applicable)")
     prompt_parts.append("TARGET_METHOD: method_name (if applicable)")
     prompt_parts.append("TARGET_FUNCTION: function_name (if applicable)")
+    prompt_parts.append("")
+    prompt_parts.append("⚠️ TARGET SEMANTICS:")
+    prompt_parts.append("• TARGET_METHOD = method INSIDE a class → REQUIRES TARGET_CLASS")
+    prompt_parts.append("• TARGET_FUNCTION = function at MODULE LEVEL (outside any class)")
+    prompt_parts.append("• NEVER mix them: a method needs TARGET_CLASS, a function does not.")
     prompt_parts.append("TARGET_ATTRIBUTE: attribute_name (for class fields)")  # NEW
     prompt_parts.append("INSERT_AFTER: element_name_or_pattern")
     prompt_parts.append("INSERT_BEFORE: element_name_or_pattern")             # NEW
@@ -5787,7 +5797,7 @@ def _build_code_generator_system_prompt_agent() -> str:
     prompt_parts.append("5. INCLUDE DOCSTRINGS — every function/method needs a docstring")
     prompt_parts.append("6. NO UNAUTHORIZED DELETIONS — Never delete, omit, or 'clean up' existing code unless the instruction explicitly asks for it. When replacing a block or method, you MUST retain all original lines that are not the direct target of the change.")    
     prompt_parts.append("7. MATCH STYLE — follow the existing code style in the file")
-    prompt_parts.append("8. USE THE CORRECT PROGRAMMING LANGUAGE — generate code in the language appropriate for each file (Python, JavaScript, TypeScript, Java, Go).")
+    prompt_parts.append("8. USE THE CORRECT LANGUAGE AND MODE STACK — generate code in the language appropriate for each file, and take MODE only from that file's language guide. Python modes apply ONLY to .py; DIFF_* modes apply ONLY to non-Python files. In a multi-language task decide the stack per FILE path, never per task.")
     prompt_parts.append("")
     return "\n".join(prompt_parts)
 
@@ -5818,20 +5828,21 @@ CODE_GENERATOR_USER_PROMPT_AGENT = _build_code_generator_user_prompt_agent()
 def _detect_languages_from_files(file_paths: List[str]) -> Set[str]:
     """Detect non-Python programming languages from a list of file paths. Returns a set of language identifiers: 'javascript', 'go', 'java', 'sql'."""
     ext_to_lang = {
-        ".py": "python",
-        ".js": "javascript",
-        ".jsx": "javascript",
-        ".ts": "javascript",
-        ".tsx": "javascript",
-        ".mjs": "javascript",
-        ".cjs": "javascript",
-        ".go": "go",
-        ".java": "java",
-        ".kt": "java",
-        ".kts": "java",
-        ".sql": "sql",
-    }
-    
+    ".py": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".ts": "javascript",
+    ".tsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".cts": "javascript",
+    ".mts": "javascript",
+    ".go": "go",
+    ".java": "java",
+    ".kt": "java",
+    ".kts": "java",
+    ".sql": "sql",
+    }    
     detected = set()
     
     for file_path in file_paths:
@@ -5852,20 +5863,21 @@ def _detect_languages_from_instruction(instruction: str) -> Set[str]:
     (new files to be created), which wouldn't be in file_contents.
     """
     ext_to_lang = {
-        ".py": "python",
-        ".js": "javascript",
-        ".jsx": "javascript",
-        ".ts": "javascript",
-        ".tsx": "javascript",
-        ".mjs": "javascript",
-        ".cjs": "javascript",
-        ".go": "go",
-        ".java": "java",
-        ".kt": "java",
-        ".kts": "java",
-        ".sql": "sql",
-    }
-    
+    ".py": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".ts": "javascript",
+    ".tsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".cts": "javascript",
+    ".mts": "javascript",
+    ".go": "go",
+    ".java": "java",
+    ".kt": "java",
+    ".kts": "java",
+    ".sql": "sql",
+    }    
     detected = set()
     
     # Pattern to find file paths in instruction
@@ -5928,6 +5940,10 @@ def _get_javascript_prompt_injection() -> str:
     parts.append("   ⚠️ WARNING: These are targeting FIELDS, NOT standalone actions. NEVER use REPLACE_METHOD, ADD_METHOD, or any Python-only mode below.")
     parts.append("")
     parts.append("❌ FORBIDDEN MODES (PYTHON-ONLY - NEVER USE FOR JS/TS):")
+
+    parts.append("   • The legacy names listed below are hidden Python compatibility aliases, not recommended modes — they are listed only so they are never emitted for non-Python targets.")
+
+    parts.append("   • PY_REPLACE_EXISTING, PY_INSERT_NEW, PY PATCH IN METHOD/FUNCTION, PY REPLACE IN METHOD/FUNCTION, PY REPLACE CLASS/FUNCTION — also forbidden for JS/TS")
     parts.append("   • REPLACE_METHOD, REPLACE_FUNCTION, REPLACE_CLASS, REPLACE_GLOBAL")
     parts.append("   • INSERT_CLASS, INSERT_FILE, APPEND_FILE, ADD_NEW_FUNCTION, ADD_NEW_CLASS")
     parts.append("   • PATCH_METHOD, REPLACE_IN_METHOD, REPLACE_IN_FUNCTION, INSERT_IN_FUNCTION")
@@ -5964,7 +5980,7 @@ def _get_javascript_prompt_injection() -> str:
     parts.append("• INSERT_AFTER or INSERT_BEFORE — unique anchor line to position the insertion. **CRITICAL: You MUST provide one of these anchors.**")
     parts.append("• If no unique anchor line (INSERT_AFTER/INSERT_BEFORE) can be found, use DIFF_INSERT_TARGET instead to position the code relative to a named entity.")    
     parts.append("")
-    parts.append("Optional fields:")
+    parts.append("Required fields (continued):")
     parts.append("• REPLACE_PATTERN_LINE — The 1-indexed line number of the INSERT_AFTER/INSERT_BEFORE anchor in <existing_code>. If provided and the anchor matches that line (indentation ignored), insertion happens at that exact position, bypassing uniqueness search.")
     parts.append("• REPLACE_PATTERN_LINE_END — End line of the anchor when it spans multiple lines.")
     parts.append("")
@@ -5973,7 +5989,7 @@ def _get_javascript_prompt_injection() -> str:
     parts.append("• TARGET_CLASS — Name of the class or object the method belongs to (skip for top-level functions)")
     parts.append("• TARGET_FUNCTION or TARGET_CLASS + TARGET_METHOD — scope for search (optional but recommended)")
     parts.append("• REPLACE_PATTERN — The exact code block to be replaced. CRITICAL: You MUST include every single line you intend to replace. Never use a partial or truncated pattern. PLAN PATTERN AND CODE TOGETHER: Treat the pattern and your replacement code as a single structural unit. If your replacement code introduces or retains closing elements (e.g., braces, brackets, terminators), those exact lines must also be included in your REPLACE_PATTERN. Otherwise, the original closing elements will remain and cause duplication and syntax errors.")
-    parts.append("Optional fields:")
+    parts.append("Required fields (continued):")
     parts.append("• REPLACE_PATTERN_LINE — The 1-indexed line number of the REPLACE_PATTERN in <existing_code>. If provided and the pattern matches this line, replacement is executed immediately, bypassing uniqueness search.")
     parts.append("")
     parts.append("🚨 ZERO AMBIGUITY RULE FOR DIFF_REPLACE:")
@@ -6193,6 +6209,8 @@ def _get_go_prompt_injection() -> str:
     parts.append("   • REPLACE_FUNCTION — Python-only, will fail on Go")
     parts.append("   • REPLACE_CLASS — Python-only, will fail on Go")
     parts.append("   • ADD_METHOD — Python-only, will fail on Go")
+
+    parts.append("   • PY_REPLACE_EXISTING, PY_INSERT_NEW, PY PATCH IN METHOD/FUNCTION, PY REPLACE IN METHOD/FUNCTION, PY REPLACE CLASS/FUNCTION — also forbidden for Go")
     parts.append("")
     parts.append("If you see this injection, switch to DIFF modes immediately.")
     parts.append("")
@@ -6222,6 +6240,10 @@ def _get_go_prompt_injection() -> str:
     parts.append("   ⚠️ WARNING: These are targeting FIELDS, NOT standalone actions. NEVER use REPLACE_METHOD, ADD_METHOD, or any Python-only mode below.")
     parts.append("")
     parts.append("❌ FORBIDDEN MODES (PYTHON-ONLY - NEVER USE FOR GO):")
+
+    parts.append("   • The legacy names listed below are hidden Python compatibility aliases, not recommended modes — they are listed only so they are never emitted for non-Python targets.")
+
+    parts.append("   • PY_REPLACE_EXISTING, PY_INSERT_NEW, PY PATCH IN METHOD/FUNCTION, PY REPLACE IN METHOD/FUNCTION, PY REPLACE CLASS/FUNCTION — also forbidden for Go")
     parts.append("   • REPLACE_METHOD, REPLACE_FUNCTION, REPLACE_CLASS, REPLACE_GLOBAL")
     parts.append("   • INSERT_CLASS, INSERT_FILE, APPEND_FILE, ADD_NEW_FUNCTION, ADD_NEW_CLASS")
     parts.append("   • PATCH_METHOD, REPLACE_IN_METHOD, REPLACE_IN_FUNCTION, INSERT_IN_FUNCTION")
@@ -6255,7 +6277,7 @@ def _get_go_prompt_injection() -> str:
     parts.append("• INSERT_AFTER or INSERT_BEFORE — unique anchor line to position the insertion. **CRITICAL: You MUST provide one of these anchors.**")
     parts.append("• If no unique anchor line (INSERT_AFTER/INSERT_BEFORE) can be found, use DIFF_INSERT_TARGET instead to position the code relative to a named entity.")    
     parts.append("")
-    parts.append("Optional fields:")
+    parts.append("Required fields (continued):")
     parts.append("• REPLACE_PATTERN_LINE — The 1-indexed line number of the INSERT_AFTER/INSERT_BEFORE anchor in <existing_code>. If provided and the anchor matches that line (indentation ignored), insertion happens at that exact position, bypassing uniqueness search.")
     parts.append("• REPLACE_PATTERN_LINE_END — End line of the anchor when it spans multiple lines.")
     parts.append("")
@@ -6264,7 +6286,7 @@ def _get_go_prompt_injection() -> str:
     parts.append("• TARGET_CLASS — Name of the struct/type that acts as the method receiver (required for Go methods, skip for plain functions)")
     parts.append("• TARGET_FUNCTION or TARGET_CLASS + TARGET_METHOD — scope for search (optional but recommended)")
     parts.append("• REPLACE_PATTERN — The exact code block to be replaced. CRITICAL: You MUST include every single line you intend to replace. Never use a partial or truncated pattern. PLAN PATTERN AND CODE TOGETHER: Treat the pattern and your replacement code as a single structural unit. If your replacement code introduces or retains closing elements (e.g., braces, brackets, terminators), those exact lines must also be included in your REPLACE_PATTERN. Otherwise, the original closing elements will remain and cause duplication and syntax errors.")
-    parts.append("Optional fields:")
+    parts.append("Required fields (continued):")
     parts.append("• REPLACE_PATTERN_LINE — The 1-indexed line number of the REPLACE_PATTERN in <existing_code>. If provided and the pattern matches this line, replacement is executed immediately, bypassing uniqueness search.")
     parts.append("")
     parts.append("🚨 ZERO AMBIGUITY RULE FOR DIFF_REPLACE:")
@@ -6510,6 +6532,8 @@ def _get_java_prompt_injection() -> str:
     parts.append("   • REPLACE_FUNCTION — Python-only, will fail on Java")
     parts.append("   • REPLACE_CLASS — Python-only, will fail on Java")
     parts.append("   • ADD_METHOD — Python-only, will fail on Java")
+
+    parts.append("   • PY_REPLACE_EXISTING, PY_INSERT_NEW, PY PATCH IN METHOD/FUNCTION, PY REPLACE IN METHOD/FUNCTION, PY REPLACE CLASS/FUNCTION — also forbidden for Java")
     parts.append("")
     parts.append("If you see this injection, switch to DIFF modes immediately.")
     parts.append("")
@@ -6535,6 +6559,10 @@ def _get_java_prompt_injection() -> str:
     parts.append("   ⚠️ WARNING: These are targeting FIELDS, NOT standalone actions. NEVER use REPLACE_METHOD, ADD_METHOD, or any Python-only mode below.")
     parts.append("")
     parts.append("❌ FORBIDDEN MODES (PYTHON-ONLY - NEVER USE FOR JAVA):")
+
+    parts.append("   • The legacy names listed below are hidden Python compatibility aliases, not recommended modes — they are listed only so they are never emitted for non-Python targets.")
+
+    parts.append("   • PY_REPLACE_EXISTING, PY_INSERT_NEW, PY PATCH IN METHOD/FUNCTION, PY REPLACE IN METHOD/FUNCTION, PY REPLACE CLASS/FUNCTION — also forbidden for Java")
     parts.append("   • REPLACE_METHOD, REPLACE_FUNCTION, REPLACE_CLASS, REPLACE_GLOBAL")
     parts.append("   • INSERT_CLASS, INSERT_FILE, APPEND_FILE, ADD_NEW_FUNCTION, ADD_NEW_CLASS")
     parts.append("   • PATCH_METHOD, REPLACE_IN_METHOD, REPLACE_IN_FUNCTION, INSERT_IN_FUNCTION")
@@ -6566,7 +6594,7 @@ def _get_java_prompt_injection() -> str:
     parts.append("• TARGET_FUNCTION or TARGET_CLASS + TARGET_METHOD — scope for insertion")
     parts.append("• INSERT_AFTER or INSERT_BEFORE — unique anchor line to position the insertion. **CRITICAL: You MUST provide one of these anchors.**")
     parts.append("")
-    parts.append("Optional fields:")
+    parts.append("Required fields (continued):")
     parts.append("• REPLACE_PATTERN_LINE — The 1-indexed line number of the INSERT_AFTER/INSERT_BEFORE anchor in <existing_code>. If provided and the anchor matches that line (indentation ignored), insertion happens at that exact position, bypassing uniqueness search.")
     parts.append("• REPLACE_PATTERN_LINE_END — End line of the anchor when it spans multiple lines.")
     parts.append("")
@@ -6574,7 +6602,7 @@ def _get_java_prompt_injection() -> str:
     parts.append("Required fields:")
     parts.append("• TARGET_FUNCTION or TARGET_CLASS + TARGET_METHOD — scope for search (optional but recommended)")
     parts.append("• REPLACE_PATTERN — The exact code block to be replaced. CRITICAL: You MUST include every single line you intend to replace. Never use a partial or truncated pattern. PLAN PATTERN AND CODE TOGETHER: Treat the pattern and your replacement code as a single structural unit. If your replacement code introduces or retains closing elements (e.g., braces, brackets, terminators), those exact lines must also be included in your REPLACE_PATTERN. Otherwise, the original closing elements will remain and cause duplication and syntax errors.")
-    parts.append("Optional fields:")
+    parts.append("Required fields (continued):")
     parts.append("• REPLACE_PATTERN_LINE — The 1-indexed line number of the REPLACE_PATTERN in <existing_code>. If provided and the pattern matches this line, replacement is executed immediately, bypassing uniqueness search.")
     parts.append("")
     parts.append("🚨 ZERO AMBIGUITY RULE FOR DIFF_REPLACE:")
@@ -6763,19 +6791,21 @@ def _get_python_prompt_injection() -> str:
     parts.append("=" * 60)
     parts.append("")
     parts.append("You are working with Python (.py) files.")
+    parts.append("⚠️ SCOPE: every rule, mode and example below applies ONLY to paths ending in .py. Files with any other extension follow their own language guide — never apply a Python mode to them.")
     parts.append("Use the following insertion modes when generating CODE_BLOCKs for Python files.")
     parts.append("")
     
     parts.append("🔁 STRICT ACTION-TO-MODE MAPPING")
     parts.append("The Orchestrator's ACTION determines your MODE. Do not invent modes. Follow this mapping:")
-    parts.append("• ACTION: MODIFY_METHOD      → MODE: REPLACE_METHOD (rewrite whole method) OR REPLACE_IN_METHOD (surgical line swap)")
-    parts.append("• ACTION: PATCH_METHOD        → MODE: PATCH_METHOD (insert new lines) OR REPLACE_IN_METHOD (swap lines)")
-    parts.append("• ACTION: ADD_METHOD          → MODE: INSERT_CLASS (add method to class)")
-    parts.append("• ACTION: MODIFY_FUNCTION     → MODE: REPLACE_FUNCTION (rewrite whole function) OR REPLACE_IN_FUNCTION (surgical line swap)")
-    parts.append("• ACTION: ADD_FUNCTION        → MODE: ADD_NEW_FUNCTION")
-    parts.append("• ACTION: MODIFY_ATTRIBUTE    → MODE: REPLACE_IN_CLASS")
-    parts.append("• ACTION: MODIFY_GLOBAL       → MODE: REPLACE_GLOBAL")
-    parts.append("• ACTION: UPDATE_IMPORTS      → MODE: INSERT_IMPORT OR REPLACE_IMPORT")
+    parts.append("• ACTION: MODIFY_METHOD      → MODE: REPLACE_METHOD (rewrite whole method) OR PY REPLACE IN METHOD/FUNCTION (surgical line swap)")
+    parts.append("• ACTION: PATCH_METHOD        → MODE: PY PATCH IN METHOD/FUNCTION (insert new lines) OR PY REPLACE IN METHOD/FUNCTION (swap lines)")
+    parts.append("• ACTION: ADD_METHOD          → MODE: INSERT_INTO_CLASS (add method to class)")
+    parts.append("• ACTION: MODIFY_FUNCTION     → MODE: PY REPLACE CLASS/FUNCTION (rewrite whole function) OR PY REPLACE IN METHOD/FUNCTION (surgical line swap)")
+    parts.append("• ACTION: MODIFY_CLASS        → MODE: PY REPLACE CLASS/FUNCTION")
+    parts.append("• ACTION: ADD_FUNCTION        → MODE: PY_INSERT_NEW")
+    parts.append("• ACTION: MODIFY_ATTRIBUTE    → MODE: PY_REPLACE_EXISTING")
+    parts.append("• ACTION: MODIFY_GLOBAL       → MODE: PY_REPLACE_EXISTING (or PY_INSERT_NEW for a genuinely new global)")
+    parts.append("• ACTION: UPDATE_IMPORTS      → MODE: PY_INSERT_NEW (add) OR PY_REPLACE_EXISTING (replace)")
     parts.append("• ACTION: REPLACE_FILE        → MODE: REPLACE_FILE")
     parts.append("")   
     parts.append("```")
@@ -6785,6 +6815,11 @@ def _get_python_prompt_injection() -> str:
     parts.append("TARGET_CLASS: ClassName (if applicable)")
     parts.append("TARGET_METHOD: method_name (if applicable)")
     parts.append("TARGET_FUNCTION: function_name (if applicable)")
+    parts.append("")
+    parts.append("⚠️ TARGET SEMANTICS:")
+    parts.append("• TARGET_METHOD = method INSIDE a class → REQUIRES TARGET_CLASS")
+    parts.append("• TARGET_FUNCTION = function at MODULE LEVEL (outside any class)")
+    parts.append("• NEVER mix them: a method needs TARGET_CLASS, a function does not.")    
     parts.append("TARGET_ATTRIBUTE: attribute_name (for class fields)")  # NEW
     parts.append("INSERT_AFTER: element_name_or_pattern")
     parts.append("INSERT_BEFORE: element_name_or_pattern")             # NEW
@@ -6813,21 +6848,12 @@ def _get_python_prompt_injection() -> str:
     parts.append("|------|-------------|-----------------|")
     parts.append("| REPLACE_FILE | Create new file OR replace entire file | (none) |")
     parts.append("| REPLACE_METHOD | Replace an existing METHOD definition (function) | TARGET_CLASS, TARGET_METHOD |")
-    parts.append("| REPLACE_FUNCTION | Replace existing module-level function | TARGET_FUNCTION |")
-    parts.append("| REPLACE_CLASS | Replace entire class | TARGET_CLASS |")
-    parts.append("| REPLACE_GLOBAL | Replace global variable/constant  | REPLACE_PATTERN, REPLACE_PATTERN_LINE (optional), REPLACE_PATTERN_LINE_END (optional) |")    
-    parts.append("| INSERT_CLASS | Add a NEW METHOD to an existing class | TARGET_CLASS, optionally INSERT_AFTER |")
-    parts.append("| INSERT_FILE | Add code after imports | (none) |")
-    parts.append("| APPEND_FILE | Add code at end of file | (none) |")
-    parts.append("| INSERT_IMPORT | Add import statement | (none) |")
-    parts.append("| REPLACE_IMPORT | Replace existing import statement | REPLACE_PATTERN, REPLACE_PATTERN_LINE (optional), REPLACE_PATTERN_LINE_END (optional) |")
-    parts.append("| PATCH_METHOD | Insert lines INSIDE existing method | TARGET_CLASS (if in class), TARGET_METHOD, INSERT_AFTER or INSERT_BEFORE, REPLACE_PATTERN_LINE (optional), REPLACE_PATTERN_LINE_END (optional) |")
-    parts.append("| INSERT_IN_CLASS | Add a NEW ATTRIBUTE/FIELD to class body  | TARGET_CLASS, INSERT_AFTER |")
-    parts.append("| REPLACE_IN_CLASS | Replace a class ATTRIBUTE/FIELD in class body | TARGET_CLASS, TARGET_ATTRIBUTE, REPLACE_PATTERN, REPLACE_PATTERN_LINE (optional), REPLACE_PATTERN_LINE_END (optional) |")
-    parts.append("| REPLACE_IN_METHOD | Replace code lines inside a method's body | TARGET_METHOD, REPLACE_PATTERN, TARGET_CLASS (optional), INSERT_AFTER or INSERT_BEFORE (optional), REPLACE_PATTERN_LINE (optional), REPLACE_PATTERN_LINE_END (optional) |")
-    parts.append("| REPLACE_IN_FUNCTION| Replace SPECIFIC LINES in function| TARGET_FUNCTION, REPLACE_PATTERN, INSERT_AFTER or INSERT_BEFORE (optional), REPLACE_PATTERN_LINE (optional), REPLACE_PATTERN_LINE_END (optional) |")   
-    parts.append("| INSERT_IN_FUNCTION | Insert lines INSIDE existing function | TARGET_FUNCTION, INSERT_AFTER or INSERT_BEFORE, REPLACE_PATTERN_LINE (optional), REPLACE_PATTERN_LINE_END (optional) |")
-    parts.append("| ADD_NEW_FUNCTION | Add new global function | (none) |")
+    parts.append("| INSERT_INTO_CLASS | Add a NEW METHOD to an existing class | TARGET_CLASS, optionally INSERT_AFTER |")
+    parts.append("| PY REPLACE CLASS/FUNCTION | Replace whole class OR whole function | exactly one of TARGET_CLASS / TARGET_FUNCTION |")
+    parts.append("| PY PATCH IN METHOD/FUNCTION | Insert lines INSIDE existing method/function | TARGET_METHOD or TARGET_FUNCTION, INSERT_AFTER or INSERT_BEFORE, REPLACE_PATTERN_LINE, REPLACE_PATTERN_LINE_END |")
+    parts.append("| PY REPLACE IN METHOD/FUNCTION | Replace code lines inside a method/function body | TARGET_METHOD or TARGET_FUNCTION, REPLACE_PATTERN, TARGET_CLASS (optional), REPLACE_PATTERN_LINE, REPLACE_PATTERN_LINE_END |")
+    parts.append("| PY_REPLACE_EXISTING | Replace any existing unique fragment (import, class attribute, global, constant, statement) | exact REPLACE_PATTERN, REPLACE_PATTERN_LINE[_END]; optional target fields to bound search |")
+    parts.append("| PY_INSERT_NEW | Insert any new code (new import, function, class, attribute, global) | new code, INSERT_AFTER / INSERT_BEFORE / ANCHOR_PATTERN / line hints |")    
     parts.append("")
     
     parts.append("")
@@ -6836,9 +6862,9 @@ def _get_python_prompt_injection() -> str:
     parts.append("To delete any code, replace it with commented‑out lines using '#' (soft delete).")
     parts.append("Use the STANDARD replacement modes, for example:")
     parts.append("  • Delete a METHOD → REPLACE_METHOD with commented‑out body")
-    parts.append("  • Delete code INSIDE a method → REPLACE_IN_METHOD with commented‑out lines")
+    parts.append("  • Delete code INSIDE a method/function → PY REPLACE IN METHOD/FUNCTION with commented‑out lines")
     parts.append("Apply the same pattern to functions, classes, attributes, etc.")
-    parts.append("NEVER use REPLACE_GLOBAL for deletions inside classes or functions.")
+    parts.append("NEVER use PY_REPLACE_EXISTING for deletions inside classes or functions.")
     parts.append("")    
     parts.append("⚠️ STRUCTURAL INTEGRITY DURING DELETION:")
     parts.append("Never comment out ONLY the header of a block (e.g., `if x:`, `for i in y:`, `def method():`).")
@@ -6852,14 +6878,16 @@ def _get_python_prompt_injection() -> str:
     parts.append("")
     parts.append("=" * 60)
     parts.append("")
-    parts.append("REPLACE_IN_METHOD, REPLACE_IN_FUNCTION, REPLACE IMPORT< REPLACE_IN_CLASS and REPLACE_GLOBAL support multi-line REPLACE_PATTERN.")
+    parts.append("PY REPLACE IN METHOD/FUNCTION, PY PATCH IN METHOD/FUNCTION and PY_REPLACE_EXISTING support multi-line REPLACE_PATTERN.")
     parts.append("A multi-line pattern consists of 2–10 consecutive lines copied exactly from the original file.")
     parts.append("")
     parts.append("HOW TO WRITE a multi-line REPLACE_PATTERN:")
     parts.append("• Include 2–10 consecutive lines from the original file, starting and ending at natural boundaries")
     parts.append("• Copy indentation byte-for-byte — no added/removed spaces, no tab↔space mixing")
     parts.append("• Keep original blank/empty lines inside the pattern — do NOT trim or reformat")
-    parts.append("• Ensure the pattern is unique within the target scope (method, function, or global)")
+    parts.append("• Ensure the pattern is unique within the target scope (method, function, class, attribute, global, etc.)")
+    parts.append("• Never truncate to the opening line — include the closing delimiter/terminator; the replacement must be a complete, self-contained statement")    
+    
     parts.append("")    
     
     parts.append("")
@@ -6874,42 +6902,35 @@ def _get_python_prompt_injection() -> str:
     parts.append("")
     parts.append("If your target line is a HIGH-RISK pattern, or you have ANY doubt it is unique, you MUST do one of the following:")
     parts.append("1. Expand REPLACE_PATTERN to include 1-2 surrounding lines (copy exact indentation byte-for-byte from <existing_code>).")
-    parts.append("2. Switch to REPLACE_METHOD / REPLACE_FUNCTION and rewrite the ENTIRE entity. (CRITICAL: When rewriting the entire entity, you MUST copy all unchanged lines from <existing_code> byte-for-byte. Do not lose any existing logic).")    
-    parts.append("3. Provide `REPLACE_PATTERN_LINE: <line_number>` (1-indexed). You MUST provide the exact line number from <existing_code> — it will execute the replacement immediately at that line if the pattern matches, bypassing the standard search. This is mandatory to guarantee the exact location of the change and speed up the process. For multi-line patterns, you MUST also provide `REPLACE_PATTERN_LINE_END: <line_number>` to specify the end line.")
+    parts.append("2. Switch to REPLACE_METHOD / PY REPLACE CLASS/FUNCTION and rewrite the ENTIRE entity. (CRITICAL: When rewriting the entire entity, you MUST copy all unchanged lines from <existing_code> byte-for-byte. Do not lose any existing logic).")    
+    parts.append("3. Provide `REPLACE_PATTERN_LINE: <line_number>` (1-indexed) — a priority fast attempt. When the pinned line matches the exact pattern, that line/range is used immediately. If the hint misses (wrong line, out-of-scope, or a short fragment of a multiline block), the engine performs an ordinary unique scoped search inside the allowed scope (method/function/class/global) before any staging error. For multi-line patterns, also provide `REPLACE_PATTERN_LINE_END: <line_number>` for the end line.")
     parts.append("")
-    parts.append("NEVER submit a short, generic REPLACE_PATTERN. NEVER use REPLACE_IN_METHOD to replace an entire method body (use REPLACE_METHOD instead).")
+    parts.append("NEVER submit a short, generic REPLACE_PATTERN. NEVER use PY REPLACE IN METHOD/FUNCTION to replace an entire method body (use REPLACE_METHOD instead).")
     parts.append("")        
     
     
-    parts.append("MODE DESCRIPTIONS")
-    parts.append("-" * 20)
+    parts.append("CANONICAL PYTHON MODE RULES")
+    parts.append("-" * 30)
+    parts.append("• REPLACE_FILE — overwrite the entire file (create new file OR full rewrite). No target fields required.")
+    parts.append("• REPLACE_METHOD — replace one existing METHOD definition (inside a class). Requires TARGET_CLASS + TARGET_METHOD.")
+    parts.append("• INSERT_INTO_CLASS — append a NEW METHOD to an existing class. Requires TARGET_CLASS; optional INSERT_AFTER.")
+    parts.append("• PY REPLACE CLASS/FUNCTION — replace exactly one WHOLE class OR one WHOLE function. Requires exactly one of TARGET_CLASS / TARGET_FUNCTION.")
+    parts.append("• PY PATCH IN METHOD/FUNCTION — insert new lines INSIDE an existing method/function. Requires TARGET_METHOD (with TARGET_CLASS) for methods, or TARGET_FUNCTION for module-level functions; INSERT_AFTER or INSERT_BEFORE; REPLACE_PATTERN_LINE / REPLACE_PATTERN_LINE_END. Search is confined to the named method/function.")
+    parts.append("• PY REPLACE IN METHOD/FUNCTION — replace existing lines INSIDE a method/function body. Requires TARGET_METHOD or TARGET_FUNCTION (plus TARGET_CLASS for a method inside a class) and an exact REPLACE_PATTERN; REPLACE_PATTERN_LINE / REPLACE_PATTERN_LINE_END. Search is confined to the named method/function.")
+    parts.append("• PY_REPLACE_EXISTING — ONE fixed Python replace engine. Requires an exact REPLACE_PATTERN (single- or multi-line) and REPLACE_PATTERN_LINE[_END]. Uniqueness gate applies. All existing tree-sitter / pyright / structural checks and validation remain unchanged.")
+    parts.append("• PY_INSERT_NEW — ONE fixed Python insert engine. Requires the new code and INSERT_AFTER / INSERT_BEFORE / ANCHOR_PATTERN / line hints. Unique anchor search. All existing checks and validation remain unchanged. TARGET_CLASS/TARGET_FUNCTION/TARGET_METHOD/TARGET_ATTRIBUTE bound the search scope; class-body insertion is indentation-correct and inside the target body.")   
+    parts.append("  ⚠️ INSERT_AFTER / INSERT_BEFORE anchor to ONE LINE, not to a whole entity — naming a `def`/`class` line inserts INSIDE its body; anchor to the entity's LAST line to place code after it.")
+    parts.append("• PLACEMENT & INDENTATION: The order of functions/methods matters. If a specific position is required, you MUST use INSERT_AFTER/INSERT_BEFORE with a unique anchor. The emitted code MUST preserve the exact, full indentation context byte-for-byte from <existing_code> to prevent syntax errors.")
+    parts.append("")
+    parts.append("LINE-HINT SEMANTICS (all modes accepting REPLACE_PATTERN_LINE):")
+    parts.append("• A line hint is a priority fast attempt: when the pinned line matches the exact pattern, that range is used immediately.")
+    parts.append("• When the hint misses, the engine performs an ordinary unique scoped search inside the allowed scope (method/function/class/global) BEFORE any staging error.")
+    parts.append("• The uniqueness gate and ALL existing tree-sitter / pyright / structural validation remain unchanged for every mode.")
+    parts.append("• Multi-line REPLACE_PATTERN and multi-line anchors are supported everywhere an exact pattern is accepted.")
+    parts.append("• Non-Python DIFF_* line hints are NOT soft: an explicit REPLACE_PATTERN_LINE remains authoritative and in-scope for DIFF_* staging; the 'Outside-scope fallback skipped' behavior is unchanged.")
+    parts.append("")
     
-    # File Level
-    parts.append("REPLACE_FILE: Overwrites the entire file content. Use for creating new files or completely rewriting existing ones.")
-    parts.append("APPEND_FILE: Appends code to the very end of the file. Use for adding independent code like new classes or helpers.")
-    parts.append("INSERT_FILE: Inserts code immediately after imports. Use for adding module-level constants or setup logic.")
-    
-    # Global Function Level
-    parts.append("ADD_NEW_FUNCTION: Adds a new global function to the file. Use for creating new standalone functions. Use for creating new standalone functions, including single-line functions.")
-    parts.append("REPLACE_FUNCTION: Replaces an existing global function entirely. Use when rewriting a function's full logic. Use when rewriting a function's full logic, including single-line functions.")
-    parts.append("INSERT_IN_FUNCTION: Inserts specific lines inside an existing global function. Use for injecting logic into a function flow.")
-    parts.append("REPLACE_IN_FUNCTION: Replaces specific lines within a global function. Use for surgical updates inside a function body.")
-    
-    # Class Structure Level (Methods)
-    parts.append("REPLACE_CLASS: Replaces an entire class definition. Use for major refactoring of a class structure.")
-    parts.append("INSERT_CLASS: Adds a new method to an existing class. Use for extending a class with new functionality.")
-    parts.append("REPLACE_METHOD: Replaces an existing method entirely. Use for updating the full logic of a specific class method.")
-    parts.append("PATCH_METHOD: Inserts lines inside an existing method. Use for injecting logic into a method's flow without rewriting it.")
-    parts.append("REPLACE_IN_METHOD: Replaces specific lines within a method. Use for surgical fixes inside a method body.")
-    
-    # Class Body Level (Attributes/Fields)
-    parts.append("INSERT_IN_CLASS: Declares NEW fields or attributes in the class body. Use to add properties or schema definitions.")
-    parts.append("REPLACE_IN_CLASS: Overwrites EXISTING field or attribute definitions in the class body. Use to change default values or type hints of class properties.")
-    
-    # Imports & Globals
-    parts.append("INSERT_IMPORT: Adds a new import statement. Use for ensuring necessary dependencies are present.")
-    parts.append("REPLACE_IMPORT: Replaces an existing import line. Use for updating library paths or alias changes.")
-    parts.append("REPLACE_GLOBAL: Replaces a specific global variable or constant. Use for updating top-level assignments. You must replace the entire constant or variable definition, not just a fragment of it. (NOT for methods/functions/classes, including single-line functions)")
+    parts.append("Class-body fields, imports, globals and constants go through PY_REPLACE_EXISTING (replace existing, exact REPLACE_PATTERN) or PY_INSERT_NEW (new code, optional anchors); both use the same checks and validation.")
     
     parts.append("")    
     
@@ -6949,7 +6970,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/utils/strings.py")
-    parts.append("MODE: REPLACE_FUNCTION")
+    parts.append("MODE: PY REPLACE CLASS/FUNCTION")
     parts.append("TARGET_FUNCTION: normalize_slug")
     parts.append("# Note: No TARGET_CLASS provided for global scope")
     parts.append("")
@@ -6969,7 +6990,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/services/auth.py")
-    parts.append("MODE: INSERT_CLASS")
+    parts.append("MODE: INSERT_INTO_CLASS")
     parts.append("TARGET_CLASS: AuthService")
     parts.append("INSERT_AFTER: validate_token")
     parts.append("")
@@ -6987,15 +7008,13 @@ def _get_python_prompt_injection() -> str:
     parts.append("")
     
     # Example 3: Add new Function
-    parts.append("**Example 3: Add New Function (Module Scope)**")
+    parts.append("**Example 3: Add New Function (Module Scope) — anchored after the preceding function**")
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/services/calculations.py")
-    parts.append("MODE: ADD_NEW_FUNCTION")
-    parts.append("INSERT_AFTER: calculate_base_price")
-    parts.append("# Adds a new standalone function after the specified existing function/class.")
-    parts.append("# If INSERT_AFTER is omitted, it's added at the end of the file,")
-    parts.append("# but before 'if __name__ == \"__main__\":' if present.")
+    parts.append("MODE: PY_INSERT_NEW")
+    parts.append("INSERT_AFTER:     return round(amount / (1 + rate), 2)")
+    parts.append("REPLACE_PATTERN_LINE: 18")
     parts.append("")
     parts.append("```python")
     parts.append("def calculate_tax(amount: float, rate: float) -> float:")
@@ -7007,7 +7026,6 @@ def _get_python_prompt_injection() -> str:
     parts.append("### END_CODE_BLOCK")
     parts.append("```")
     parts.append("")    
-    
     
     # Example 4: Create new file
     parts.append("**Example 4: Create new file**")
@@ -7036,23 +7054,23 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/services/auth.py")
-    parts.append("MODE: INSERT_IMPORT")
+    parts.append("MODE: PY_INSERT_NEW")
+    parts.append("INSERT_AFTER: from app.core import logging")
+    parts.append("REPLACE_PATTERN_LINE: 3")
     parts.append("")
     parts.append("```python")
     parts.append("from typing import Optional")
     parts.append("import jwt")
     parts.append("```")
     parts.append("### END_CODE_BLOCK")
-    parts.append("```")
-    parts.append("")
-    
+    parts.append("```")    
     
 # Example 6: Replace Import
     parts.append("**Example 6: Replace import statement**")
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/main.py")
-    parts.append("MODE: REPLACE_IMPORT")
+    parts.append("MODE: PY_REPLACE_EXISTING")
     parts.append("REPLACE_PATTERN: from app.old_lib import OldClass")
     parts.append("")
     parts.append("```python")
@@ -7067,7 +7085,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/main.py")
-    parts.append("MODE: REPLACE_IMPORT")
+    parts.append("MODE: PY_REPLACE_EXISTING")
     parts.append("REPLACE_PATTERN: from app.old_lib import OldClass")
     parts.append("REPLACE_PATTERN_LINE: 10")
     parts.append("")
@@ -7082,7 +7100,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/main.py")
-    parts.append("MODE: REPLACE_IMPORT")
+    parts.append("MODE: PY_REPLACE_EXISTING")
     parts.append("REPLACE_PATTERN: from app.old_lib import (")
     parts.append("    OldClass,")
     parts.append("    AnotherClass,")
@@ -7108,7 +7126,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/services/api_client.py")
-    parts.append("MODE: INSERT_CLASS")
+    parts.append("MODE: INSERT_INTO_CLASS")
     parts.append("TARGET_CLASS: APIClient")
     parts.append("")
     parts.append("```python")
@@ -7166,47 +7184,50 @@ def _get_python_prompt_injection() -> str:
     
     
     
-    # Example 8: Insert lines inside existing method (PATCH_METHOD)
-    parts.append("**Example : Insert lines inside existing method (PATCH_METHOD)**")
-    parts.append("")
-    parts.append("Use PATCH_METHOD when you need to ADD lines inside an existing method")
-    parts.append("WITHOUT replacing the entire method.")
+    # Example 8: Insert lines inside existing method or function (PY PATCH IN METHOD/FUNCTION)
+    parts.append("**Example 8: Insert lines inside existing method or function (PY PATCH IN METHOD/FUNCTION)**")
+    parts.append("Adds NEW lines inside the target method/function; everything else stays unchanged. Line hints may pin the anchor position.")
+    parts.append("If neither INSERT_AFTER nor INSERT_BEFORE is specified, code is inserted before the first 'return' statement.")    
+    
+    parts.append("WITHOUT replacing the entire method/function.")
     parts.append("")
     parts.append("Required fields:")
     parts.append("- TARGET_CLASS: Class containing the method (if applicable)")
-    parts.append("- TARGET_METHOD: Method to patch")
+    parts.append("- TARGET_METHOD: Method to patch (for a method inside a class)")
+    parts.append("- TARGET_FUNCTION: Module-level function to patch (outside any class)")
     parts.append("- INSERT_AFTER: Unique string pattern to insert AFTER")
     parts.append("- OR INSERT_BEFORE: Unique string pattern to insert BEFORE")
 
     parts.append("")
-    parts.append("Optional fields:")
-    parts.append("- REPLACE_PATTERN_LINE: 1-indexed line number of the INSERT_AFTER/INSERT_BEFORE anchor in <existing_code>. If provided and the anchor text matches this line (ignoring indentation), insertion executes immediately at that exact position, bypassing uniqueness search.")
-    parts.append("- REPLACE_PATTERN_LINE_END: End line (1-indexed) when the anchor spans multiple lines (REPLACE_PATTERN_LINE..REPLACE_PATTERN_LINE_END inclusive). If the line does not match, normal anchor search is used.")
+    parts.append("Required fields (continued):")
+    parts.append("- REPLACE_PATTERN_LINE: 1-indexed line number of the INSERT_AFTER/INSERT_BEFORE anchor in <existing_code>. A priority fast attempt: when the pinned line matches the anchor (ignoring indentation), that position is used immediately. When the hint misses, the engine performs an ordinary unique scoped search inside the target method/function BEFORE any staging error.")
+    parts.append("- REPLACE_PATTERN_LINE_END: End line (1-indexed) when the anchor spans multiple lines (REPLACE_PATTERN_LINE..REPLACE_PATTERN_LINE_END inclusive).")    
+    
     parts.append("")
     parts.append("")
     parts.append("The code you provide will be INSERTED at the specified location.")
-    parts.append("The rest of the method remains unchanged.")
+    parts.append("The rest of the method/function remains unchanged.")
     parts.append("")
     parts.append("If neither INSERT_AFTER nor INSERT_BEFORE specified,")
     parts.append("code is inserted before the first 'return' statement.")
     parts.append("")
-    parts.append("⚠️ **PATCH_METHOD vs REPLACE_METHOD:**")
-    parts.append("- PATCH_METHOD: Insert NEW lines (method body grows)")
+    parts.append("⚠️ **PY PATCH IN METHOD/FUNCTION vs REPLACE_METHOD:**")
+    parts.append("- PY PATCH IN METHOD/FUNCTION: Insert NEW lines (method/function body grows)")
     parts.append("- REPLACE_METHOD: Replace ENTIRE method (provide complete new code)")
     parts.append("")    
     
-    parts.append("**Example 8: Insert lines inside existing method (PATCH_METHOD)**")
+    parts.append("**Example 8: Insert lines inside existing method or function (PY PATCH IN METHOD/FUNCTION)**")
 
     parts.append("Anchor line hints (REPLACE_PATTERN_LINE / REPLACE_PATTERN_LINE_END) may be added to position INSERT_AFTER/INSERT_BEFORE exactly.")
-    parts.append("Use PATCH_METHOD when you need to ADD lines inside an existing method WITHOUT replacing the entire method.")
+    parts.append("Use PY PATCH IN METHOD/FUNCTION when you need to ADD lines inside an existing method or function WITHOUT replacing the entire method/function.")
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/services/user.py")
-    parts.append("MODE: PATCH_METHOD")
+    parts.append("MODE: PY PATCH IN METHOD/FUNCTION")
     parts.append("TARGET_CLASS: UserService")
     parts.append("TARGET_METHOD: update_profile")
-    parts.append("INSERT_AFTER: if not user:")
-    parts.append("REPLACE_PATTERN_LINE: 23")                                          # ⭐ ДОБАВЛЕНО
+    parts.append("INSERT_AFTER: user = self.repo.get(user_id)")
+    parts.append("REPLACE_PATTERN_LINE: 23")    
     parts.append("")
     parts.append("```python")
     parts.append("        # Log the update attempt")
@@ -7219,46 +7240,24 @@ def _get_python_prompt_injection() -> str:
     
     
     
-    parts.append("**Example 9: Replacing a class attribute or field (REPLACE_IN_CLASS)")
+    parts.append("**Example 9: Replacing a class attribute or field (PY_REPLACE_EXISTING)**")
+    parts.append("```")
     parts.append("### CODE_BLOCK")
-    parts.append("```python")
     parts.append("FILE: app/models.py")
-    parts.append("MODE: REPLACE_IN_CLASS")
+    parts.append("MODE: PY_REPLACE_EXISTING")
     parts.append("TARGET_CLASS: User")
     parts.append("TARGET_ATTRIBUTE: email")
-    parts.append("REPLACE_PATTERN: email")
+    parts.append("REPLACE_PATTERN: email = Column(String(120), unique=True)")
     parts.append("")
     parts.append("```python")
     parts.append("    email = Column(String(255), unique=True, nullable=False)")
     parts.append("```")
     parts.append("### END_CODE_BLOCK")
-    parts.append("")
+    parts.append("```")
+    parts.append("")        
         
-        
-    parts.append("**Example 9a: REPLACE_IN_CLASS — single-line pattern with REPLACE_PATTERN_LINE**")
-    parts.append("Use when the attribute is a single line and you know its exact line number from <existing_code>.")
-    parts.append("Providing REPLACE_PATTERN_LINE guarantees the replacement happens at the correct location,")
-    parts.append("bypassing the uniqueness search entirely.")
-    parts.append("```")
-    parts.append("### CODE_BLOCK")
-    parts.append("FILE: app/models/user.py")
-    parts.append("MODE: REPLACE_IN_CLASS")
-    parts.append("TARGET_CLASS: User")
-    parts.append("TARGET_ATTRIBUTE: status")
-    parts.append("REPLACE_PATTERN: status = Column(String(20), default='active')")
-    parts.append("REPLACE_PATTERN_LINE: 14")
-    parts.append("")
-    parts.append("```python")
-    parts.append("    status = Column(String(20), default='pending', nullable=False)")
-    parts.append("```")
-    parts.append("### END_CODE_BLOCK")
-    parts.append("```")
-    parts.append("")
-    parts.append("⚠️ REPLACE_PATTERN_LINE is 1-indexed and refers to the line in <existing_code>.")
-    parts.append("If the pattern matches that line, replacement is immediate — no search needed.")
-    parts.append("")
     
-    parts.append("**Example 9b: REPLACE_IN_CLASS — multi-line REPLACE_PATTERN (dict / list / compound attribute)**")
+    parts.append("**Example 9b: PY_REPLACE_EXISTING — multi-line REPLACE_PATTERN (dict / list / compound attribute)**")
     parts.append("")
     parts.append("Use when the class attribute spans multiple lines (e.g. a dict literal, list, or")
     parts.append("multi-line expression). The REPLACE_PATTERN MUST cover ALL lines of the original")
@@ -7267,7 +7266,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/services/config.py")
-    parts.append("MODE: REPLACE_IN_CLASS")
+    parts.append("MODE: PY_REPLACE_EXISTING")
     parts.append("TARGET_CLASS: ServiceConfig")
     parts.append("TARGET_ATTRIBUTE: DEFAULT_HEADERS")
     parts.append("REPLACE_PATTERN:")
@@ -7289,12 +7288,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("### END_CODE_BLOCK")
     parts.append("```")
     parts.append("")
-    parts.append("⚠️ Multi-line REPLACE_PATTERN rules for REPLACE_IN_CLASS:")
-    parts.append("• Include ALL consecutive lines of the original attribute (from assignment to closing delimiter)")
-    parts.append("• Copy indentation EXACTLY as it appears in <existing_code> (byte-for-byte)")
-    parts.append("• Do NOT truncate the pattern to only the first line — this will leave orphaned lines")
-    parts.append("• The replacement code must be a complete, self-contained attribute definition")
-    parts.append("")        
+
         
     # Example 10: Class Attributes (NEW)
     parts.append("**Example 10: Working with Class Attributes (Models/Schemas)**")
@@ -7302,18 +7296,21 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/models/user.py")
-    parts.append("MODE: INSERT_IN_CLASS")
+    parts.append("MODE: PY_INSERT_NEW")
     parts.append("TARGET_CLASS: User")
-    parts.append("INSERT_AFTER: email")
+    parts.append("INSERT_AFTER:     email = \"old@example.com\"")
+    parts.append("REPLACE_PATTERN_LINE: 12")
     parts.append("")
     parts.append("```python")
-    parts.append("phone_number: Optional[str] = Field(default=None)")
-    parts.append("is_active: bool = True")
+    parts.append("    phone_number: Optional[str] = Field(default=None)")
+    parts.append("    is_active: bool = True")
     parts.append("```")
     parts.append("### END_CODE_BLOCK")
     parts.append("```")
     parts.append("")
 
+    parts.append("**IMPORTANT:** New class-body fields go through `PY_INSERT_NEW` with `TARGET_CLASS` and the emitted code must use the class body's indentation; new class *methods* still use frozen `INSERT_INTO_CLASS`.")
+    parts.append("")
     # Example 11: Surgical Replacement (NEW)
     parts.append("**Example 11: Surgical Replacement inside Method**")
     parts.append("Performs surgical changes within the Method Body (indented logic). Matches Orchestrator's 'Method Body' scope.")
@@ -7321,19 +7318,14 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/core/config.py")
-    parts.append("MODE: REPLACE_IN_METHOD")
+    parts.append("MODE: PY REPLACE IN METHOD/FUNCTION")
     parts.append("TARGET_CLASS: Settings")
     parts.append("TARGET_METHOD: assemble_db_connection")
-    parts.append("REPLACE_PATTERN: return PostgresDsn.build(") # The line(s) to find
-    parts.append("REPLACE_PATTERN_LINE: 42")                                            # ⭐ ДОБАВЛЕНО
+    parts.append("REPLACE_PATTERN: scheme='postgresql',")
+    parts.append("REPLACE_PATTERN_LINE: 42")
     parts.append("")
     parts.append("```python")
-    parts.append("        # Replaces only the matching pattern lines:")
-    parts.append("        return PostgresDsn.build(")
-    parts.append("            scheme='postgresql+asyncpg',")
-    parts.append("            user=values.get('POSTGRES_USER'),")
-    parts.append("            password=values.get('POSTGRES_PASSWORD'),")
-    parts.append("        )")
+    parts.append("            scheme='postgresql+asyncpg',")   
     parts.append("```")
     parts.append("### END_CODE_BLOCK")
     parts.append("```")
@@ -7347,7 +7339,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/ui/menu.py")
-    parts.append("MODE: REPLACE_IN_METHOD")
+    parts.append("MODE: PY REPLACE IN METHOD/FUNCTION")
     parts.append("TARGET_CLASS: MenuController")
     parts.append("TARGET_METHOD: show_main_menu")
     parts.append("REPLACE_PATTERN:")
@@ -7365,19 +7357,14 @@ def _get_python_prompt_injection() -> str:
     parts.append("### END_CODE_BLOCK")
     parts.append("```")
     parts.append("")
-    parts.append("⚠️ Multi-line REPLACE_PATTERN rules:")
-    parts.append("• Include 2–10 consecutive lines from the original file")
-    parts.append("• Copy indentation EXACTLY as it appears in the file (byte-for-byte)")
-    parts.append("• Do NOT use multi-line REPLACE_PATTERN to replace an entire method")
-    parts.append("  (use REPLACE_METHOD instead)")
-    parts.append("")
+
 
     parts.append("**Example 11c: Using REPLACE_PATTERN_LINE for precise targeting**")
     parts.append("If a pattern appears multiple times, or you want to guarantee a specific line is replaced without ambiguity, provide the 1-indexed line number from <existing_code>.")
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/core/config.py")
-    parts.append("MODE: REPLACE_IN_METHOD")
+    parts.append("MODE: PY REPLACE IN METHOD/FUNCTION")
     parts.append("TARGET_CLASS: Settings")
     parts.append("TARGET_METHOD: assemble_db_connection")
     parts.append("REPLACE_PATTERN: return None")
@@ -7395,7 +7382,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/tui.py")
-    parts.append("MODE: REPLACE_IN_FUNCTION")
+    parts.append("MODE: PY REPLACE IN METHOD/FUNCTION")
     parts.append("TARGET_FUNCTION: process_data")
     parts.append("REPLACE_PATTERN: data = json.load(f)")
     parts.append("REPLACE_PATTERN_LINE: 18")                                            # ⭐ ДОБАВЛЕНО
@@ -7414,7 +7401,7 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/utils/file_ops.py")
-    parts.append("MODE: REPLACE_IN_FUNCTION")
+    parts.append("MODE: PY REPLACE IN METHOD/FUNCTION")
     parts.append("TARGET_FUNCTION: read_config")
     parts.append("REPLACE_PATTERN:")
     parts.append("    with open(path) as f:")
@@ -7430,11 +7417,6 @@ def _get_python_prompt_injection() -> str:
     parts.append("### END_CODE_BLOCK")
     parts.append("```")
     parts.append("")
-    parts.append("⚠️ Multi-line REPLACE_PATTERN rules:")
-    parts.append("• Copy indentation EXACTLY as it appears in the file (byte-for-byte)")
-    parts.append("• Do NOT use multi-line REPLACE_PATTERN to replace an entire function")
-    parts.append("  (use REPLACE_FUNCTION instead)")
-    parts.append("")
 
 
 
@@ -7443,12 +7425,10 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/main.py")
-    parts.append("MODE: INSERT_IN_FUNCTION")
+    parts.append("MODE: PY PATCH IN METHOD/FUNCTION")
     parts.append("TARGET_FUNCTION: startup_event")
-    parts.append("INSERT_BEFORE: return") # Insert before the return statement
     parts.append("")
-    parts.append("REPLACE_PATTERN_LINE: 35")                                            # ⭐ ДОБАВЛЕНО
-    parts.append("```python")
+    parts.append("```python")    
     parts.append("    await init_db()")
     parts.append("    logger.info('Database initialized')")
     parts.append("```")
@@ -7457,11 +7437,13 @@ def _get_python_prompt_injection() -> str:
     parts.append("")
 
     # Example 14: Add New Class
-    parts.append("**Example 14: Add a New Class**")
+    parts.append("**Example 14: Add a New Class — anchored after the preceding class**")
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/models/user.py")
-    parts.append("MODE: APPEND_FILE")
+    parts.append("MODE: PY_INSERT_NEW")
+    parts.append("INSERT_AFTER:     is_active = Column(Boolean, default=True)")
+    parts.append("REPLACE_PATTERN_LINE: 24")
     parts.append("")
     parts.append("```python")
     parts.append("class UserProfile(Base):")
@@ -7471,15 +7453,14 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("### END_CODE_BLOCK")
     parts.append("```")
-    parts.append("")
-    
+    parts.append("")    
     
     parts.append("")
     parts.append("**Example 15: Replace global variable**")
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/config.py")
-    parts.append("MODE: REPLACE_GLOBAL")
+    parts.append("MODE: PY_REPLACE_EXISTING")
     parts.append("REPLACE_PATTERN: DEBUG = True")
     parts.append("")
     parts.append("```python")
@@ -7489,26 +7470,12 @@ def _get_python_prompt_injection() -> str:
     parts.append("```")
     parts.append("")    
     
-    parts.append("**Example 15a: Replace single-line global variable with line hint**")
-    parts.append("```")
-    parts.append("### CODE_BLOCK")
-    parts.append("FILE: app/config.py")
-    parts.append("MODE: REPLACE_GLOBAL")
-    parts.append("REPLACE_PATTERN: DEBUG = True")
-    parts.append("REPLACE_PATTERN_LINE: 25")
-    parts.append("")
-    parts.append("```python")
-    parts.append("DEBUG = False")
-    parts.append("```")
-    parts.append("### END_CODE_BLOCK")
-    parts.append("```")
-    parts.append("")
-    
+        
     parts.append("**Example 15b: Replace multi-line global variable/dict with line range hints**")
     parts.append("```")
     parts.append("### CODE_BLOCK")
     parts.append("FILE: app/config.py")
-    parts.append("MODE: REPLACE_GLOBAL")
+    parts.append("MODE: PY_REPLACE_EXISTING")
     parts.append("REPLACE_PATTERN: DEFAULT_SETTINGS = {")
     parts.append('    "theme": "dark",')
     parts.append('    "language": "en",')
@@ -7540,8 +7507,8 @@ def _get_python_prompt_injection() -> str:
     parts.append("7. MATCH STYLE — follow the existing code style in the file")
     parts.append("8. USE THE CORRECT PROGRAMMING LANGUAGE — generate code in the language appropriate for each file (Python, JavaScript, TypeScript, Java, Go).")
     # новояз
-    parts.append("9. MULTI-LINE REPLACE_PATTERN: REPLACE_IN_METHOD, REPLACE_IN_FUNCTION, REPLACE_IN_CLASS and REPLACE_GLOBAL support multi-line REPLACE_PATTERN. Indentation must strictly match the original file byte-for-byte. FORBIDDEN: replacing an entire method or function this way — use REPLACE_METHOD / REPLACE_FUNCTION instead.")    
-    parts.append("10. REPLACE_PATTERN UNIQUENESS: You MUST ensure that the REPLACE_PATTERN appears exactly once in the target scope. If you detect multiple occurrences, you are REQUIRED to either expand the pattern to a multi-line unique block or switch to REPLACE_METHOD/REPLACE_FUNCTION. Submitting a non-unique pattern is a critical error that will abort staging. Follow the UNIQUENESS RULE section above.")    
+    parts.append("9. MULTI-LINE REPLACE_PATTERN: PY REPLACE IN METHOD/FUNCTION and PY_REPLACE_EXISTING support multi-line REPLACE_PATTERN. Indentation must strictly match the original file byte-for-byte. FORBIDDEN: replacing an entire method or function this way — use REPLACE_METHOD / PY REPLACE CLASS/FUNCTION instead.")    
+    parts.append("10. REPLACE_PATTERN UNIQUENESS: You MUST ensure that the REPLACE_PATTERN appears exactly once in the target scope. If you detect multiple occurrences, you are REQUIRED to either expand the pattern to a multi-line unique block or switch to REPLACE_METHOD / PY REPLACE CLASS/FUNCTION. Submitting a non-unique pattern is a critical error that will abort staging. Follow the UNIQUENESS RULE section above.")    
     parts.append("11. Your code must be complete – it must not end with an unfinished statement (e.g., trailing comma, unmatched parenthesis, or incomplete line).")    
 
     return "\n".join(parts)
@@ -7571,6 +7538,8 @@ def _get_sql_prompt_injection() -> str:
     parts.append("   • REPLACE_FUNCTION — Python-only, will fail on SQL")
     parts.append("   • REPLACE_CLASS — Python-only, will fail on SQL")
     parts.append("   • ADD_METHOD — Python-only, will fail on SQL")
+
+    parts.append("   • PY_REPLACE_EXISTING, PY_INSERT_NEW, PY PATCH IN METHOD/FUNCTION, PY REPLACE IN METHOD/FUNCTION, PY REPLACE CLASS/FUNCTION — also forbidden for SQL")
     parts.append("")
     parts.append("If you see this injection, switch to DIFF modes immediately.")
     parts.append("")
@@ -7598,14 +7567,14 @@ def _get_sql_prompt_injection() -> str:
     parts.append("• TARGET_FUNCTION — scope for insertion (optional for SQL)")
     parts.append("• INSERT_AFTER or INSERT_BEFORE — unique anchor line to position the insertion. **CRITICAL: You MUST provide one of these anchors.**")
     parts.append("")
-    parts.append("Optional fields:")
+    parts.append("Required fields (continued):")
     parts.append("• REPLACE_PATTERN_LINE — The 1-indexed line number of the INSERT_AFTER/INSERT_BEFORE anchor in <existing_code>. If provided and the anchor matches that line (indentation ignored), insertion happens at that exact position, bypassing uniqueness search.")
     parts.append("• REPLACE_PATTERN_LINE_END — End line of the anchor when it spans multiple lines.")
     parts.append("")
     parts.append("**MODE 2: DIFF_REPLACE** — Replace existing SQL statements")
     parts.append("Required fields:")
     parts.append("• REPLACE_PATTERN — The exact code block to be replaced. CRITICAL: You MUST include every single line you intend to replace. Never use a partial or truncated pattern. PLAN PATTERN AND CODE TOGETHER: Treat the pattern and your replacement code as a single structural unit. If your replacement code introduces or retains closing elements (e.g., braces, brackets, terminators), those exact lines must also be included in your REPLACE_PATTERN. Otherwise, the original closing elements will remain and cause duplication and syntax errors.")
-    parts.append("Optional fields:")
+    parts.append("Required fields (continued):")
     parts.append("• REPLACE_PATTERN_LINE — The 1-indexed line number of the REPLACE_PATTERN in <existing_code>. If provided and the pattern matches this line, replacement is executed immediately, bypassing uniqueness search.")
     parts.append("")
     parts.append("**MODE 3: DIFF_REPLACE_TARGET** — Completely replace an entire procedure or structure. **CRITICAL: Use this mode ONLY for replacing an entire entity, and you MUST use this mode (NOT DIFF_REPLACE) whenever you need to replace a full entity.**")
@@ -8147,6 +8116,8 @@ def _get_generic_unsupported_language_prompt_injection() -> str:
         "🚨 MANDATORY 1-INDEXED LINE NUMBER ON EVERY SUCH CODE_BLOCK:",
         "Every DIFF_REPLACE and DIFF_INSERT block MUST carry the REPLACE_PATTERN_LINE field with a 1-indexed line number of the pattern/anchor in <existing_code>; when the pattern/anchor spans multiple lines ALSO carry the REPLACE_PATTERN_LINE_END field with the inclusive end line.",
         "Python-only modes are FORBIDDEN here (never emit them): REPLACE_METHOD, REPLACE_FUNCTION, REPLACE_CLASS, REPLACE_GLOBAL, INSERT_CLASS, INSERT_FILE, APPEND_FILE, ADD_NEW_FUNCTION, PATCH_METHOD, REPLACE_IN_METHOD, REPLACE_IN_FUNCTION, INSERT_IN_FUNCTION, INSERT_IMPORT, REPLACE_IMPORT, INSERT_IN_CLASS, REPLACE_IN_CLASS.",
+
+        "The following canonical Python-only mode names are also forbidden for unsupported-language targets: PY_REPLACE_EXISTING, PY_INSERT_NEW, PY PATCH IN METHOD/FUNCTION, PY REPLACE IN METHOD/FUNCTION, PY REPLACE CLASS/FUNCTION.",
         "REPLACE_PATTERN, INSERT_AFTER and INSERT_BEFORE must be exact byte-for-byte text copied from <existing_code> (indentation preserved). Use the CODE_BLOCK grammar accepted by parse_agent_code_blocks — no invented fields, modes or aliases.",
         "",
         "EXAMPLE 1 — DIFF_REPLACE (replace two exact lines, with a mandatory line range):",

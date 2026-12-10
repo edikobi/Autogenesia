@@ -221,6 +221,14 @@
       "description": "Systematic approach to diagnosing and fixing visual or interactive bugs. Covers: layer isolation (state vs. view), event flow tracing, component boundary analysis, and layout debugging.",
       "when_to_use": "UI element looks wrong, buttons don't react, wrong data displayed, or layout is broken"
     },
+    {
+      "id": "ADV-E08",
+      "name": "PowerShell venv Access via ExecutionPolicy",
+      "category": "existing_project",
+      "description": "Practical methodology for activating a project's .venv in PowerShell on Windows when ExecutionPolicy blocks Activate.ps1. Covers policy diagnostics (Get-ExecutionPolicy -List), the safe RemoteSigned -Scope CurrentUser fix, venv activation, and why the agent pipeline works without activation.",
+      "when_to_use": "When .venv activation in PowerShell fails with an execution policy error, or when the user needs to run local scripts (Activate.ps1) in the project's virtual environment on Windows"
+    },
+
 
     {
       "id": "ADV-N01",

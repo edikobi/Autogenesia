@@ -13,6 +13,7 @@ Key features:
 
 Usage:
     from app.history.context_manager import IntraSessionCompressor
+from app.history.compressor import content_to_text
     
     compressor = IntraSessionCompressor(model_id="deepseek-reasoner")
     messages = await compressor.check_and_compress(messages)
@@ -27,6 +28,7 @@ from enum import Enum
 
 from config.settings import cfg
 from app.utils.token_counter import TokenCounter
+from app.history.compressor import content_to_text
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +140,9 @@ class IntraSessionCompressor:
     def count_tokens(self, messages: List[Dict[str, Any]]) -> int:
         """
         Count total tokens in messages list.
-        
+
         Handles both string content and multimodal content (list of parts).
+        Only text parts are counted; image_url parts are ignored entirely.
         """
         total = 0
         for msg in messages:
@@ -147,10 +150,15 @@ class IntraSessionCompressor:
             if isinstance(content, str):
                 total += self.token_counter.count(content)
             elif isinstance(content, list):
-                # Handle multimodal content (e.g., Claude cache format)
                 for part in content:
-                    if isinstance(part, dict) and "text" in part:
-                        total += self.token_counter.count(part["text"])
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        text = part.get("text")
+                        if isinstance(text, str):
+                            total += self.token_counter.count(text)
+                    elif isinstance(part, dict) and "text" in part:
+                        text = part.get("text")
+                        if isinstance(text, str):
+                            total += self.token_counter.count(text)
                     elif isinstance(part, str):
                         total += self.token_counter.count(part)
         return total
@@ -381,11 +389,10 @@ class IntraSessionCompressor:
         formatted = []
         for msg in messages:
             role = msg.get("role", "unknown")
-            content = msg.get("content", "")
+            content = content_to_text(msg.get("content", ""))
             
             if role == "tool":
                 tool_name = msg.get("name", "unknown")
-                # Сокращаем длинные tool results
                 if len(content) > 500:
                     content = content[:500] + "... [truncated]"
                 formatted.append(f"[Tool: {tool_name}] {content}")
@@ -456,18 +463,12 @@ class IntraSessionCompressor:
         - For search_code: Keep file paths + function names
         - For web_search: Keep titles + brief snippets
         """
-        content = msg.get("content", "")
+        content = content_to_text(msg.get("content", ""))
         tool_name = msg.get("name", "tool")
         
         # Handle multimodal content (Claude cache format)
-        if isinstance(content, list):
-            # Extract text from first text block
-            for part in content:
-                if isinstance(part, dict) and "text" in part:
-                    content = part["text"]
-                    break
-            else:
-                return "[PRUNED] Tool result (multimodal format)"
+        if not content:
+            return "[PRUNED] Tool result (multimodal format)"
         
         if not isinstance(content, str):
             return "[PRUNED] Tool result"

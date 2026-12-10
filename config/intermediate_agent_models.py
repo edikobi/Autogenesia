@@ -181,54 +181,70 @@ INTERMEDIATE_AGENT_REGISTRY: Dict[str, Tuple[dict, Optional[str]]] = {
 def get_intermediate_model(agent_name: str, available_providers: list, preferred_provider: Optional[str] = None) -> Tuple[str, Optional[str], Optional[str]]:
     """Select the appropriate model for an intermediate agent based on available providers.
 
-    Args:
-        agent_name: Name of the intermediate agent (must be in INTERMEDIATE_AGENT_REGISTRY).
-        available_providers: List of provider names that have API keys configured.
-        preferred_provider: Optional explicitly preferred provider for agent models.
+    Before the registry lookup, consults ``config.provider_models.get_role_override``
+    so a user overlay override wins. Custom provider names are appended to the
+    priority list so a user-selected custom provider is reachable.
 
     Returns:
-        Tuple of (model_id, reasoning_effort, provider_name) where:
-        - reasoning_effort is the agent-specific one (typically None). May return the
-          sentinel string ``"disabled"`` when the resolved model_id is in
-          THINKING_DISABLED_INTERMEDIATE_MODELS and the registry entry has no
-          explicit reasoning_effort configured. This signals
-          api_client._make_request() to inject extra_body={"thinking": {"type": "disabled"}}.
-        - provider_name is the name of the provider from which the model was selected
-          (used to route the API call through the correct provider).
-
-    Raises:
-        ValueError: If agent_name is not in the registry.
+        Tuple of (model_id, reasoning_effort, provider_name).
     """
     if agent_name not in INTERMEDIATE_AGENT_REGISTRY:
         raise ValueError(f"Unknown intermediate agent: {agent_name}. "
                          f"Valid agents: {list(INTERMEDIATE_AGENT_REGISTRY.keys())}")
+
+    # Overlay role override wins when its provider is actually available.
+    try:
+        from config.provider_models import get_role_override, list_custom_providers
+    except Exception:
+        get_role_override = None
+
+    if get_role_override is not None:
+        try:
+            override = get_role_override(agent_name)
+        except Exception:
+            override = None
+        if override:
+            ov_provider = override.get("provider")
+            ov_model = override.get("model")
+            if ov_provider in (available_providers or []) and ov_model:
+                # Respect the registry reasoning-effort sentinel only when no
+                # explicit override reasoning is declared — default None.
+                registry_effort = None
+                try:
+                    _models_dict, registry_effort = INTERMEDIATE_AGENT_REGISTRY[agent_name]
+                except Exception:
+                    registry_effort = None
+                return ov_model, registry_effort, ov_provider
 
     models_dict, reasoning_effort = INTERMEDIATE_AGENT_REGISTRY[agent_name]
 
     model_id = None
     resolved_provider: Optional[str] = None
 
-    # Check preferred provider first
     if preferred_provider is not None and preferred_provider in available_providers and preferred_provider in models_dict:
         model_id = models_dict[preferred_provider]
         resolved_provider = preferred_provider
     else:
-        # Provider priority order: DeepSeek first (cheapest), OpenRouter as fallback
+        # Provider priority order; custom providers are appended.
         priority = ["deepseek", "glm", "qwencloud", "opencode_go", "openrouter", "routerai"]
+        try:
+            from config.provider_models import list_custom_providers
+            for cp in list_custom_providers():
+                if cp not in priority:
+                    priority.append(cp)
+        except Exception:
+            pass
 
-        # Iterate through available providers in priority order
         for provider in priority:
             if provider in available_providers and provider in models_dict:
                 model_id = models_dict[provider]
                 resolved_provider = provider
                 break
 
-    # Fallback to openrouter
     if model_id is None and "openrouter" in models_dict:
         model_id = models_dict["openrouter"]
         resolved_provider = "openrouter"
 
-    # Fallback to first value in dict
     if model_id is None and models_dict:
         first_provider = next(iter(models_dict))
         model_id = models_dict[first_provider]
@@ -237,9 +253,6 @@ def get_intermediate_model(agent_name: str, available_providers: list, preferred
     if model_id is None:
         raise ValueError(f"No model available for agent: {agent_name}")
 
-    # Check if thinking should be disabled for this model in intermediate roles.
-    # Only apply "disabled" sentinel if the registry entry has no explicit reasoning_effort
-    # (i.e., reasoning_effort is None). If a non-None value is configured, preserve it.
     if model_id in THINKING_DISABLED_INTERMEDIATE_MODELS and reasoning_effort is None:
         return model_id, "disabled", resolved_provider
 
@@ -247,27 +260,65 @@ def get_intermediate_model(agent_name: str, available_providers: list, preferred
 
 
 
+
 def get_orchestrator_model_for_agent(available_providers: list, preferred_provider: Optional[str] = None) -> Tuple[str, Optional[str], Optional[str]]:
     """Select an orchestrator-tier model for agents that need orchestrator-level intelligence.
 
-    Uses get_role_models(provider, "orchestrator") from config.provider_models to select
-    from orchestrator model lists. Iterates through providers in priority order, with
-    preferred_provider tried first.
+    Reads ``get_role_override("orchestrator")`` first. The override wins
+    ONLY when its provider is in ``available_providers``, its model ID is
+    non-empty, AND that exact model ID appears as ``item[0]`` in
+    ``get_provider_models(provider)`` — custom models added through the
+    CLI/TUI are included because ``get_provider_models`` merges the user
+    overlay. A missing, malformed, stale, or unavailable override silently
+    falls through to the existing ordered
+    ``get_role_models(provider, "orchestrator")`` loop. Exceptions from
+    override or catalogue lookup are treated as "no valid override"; there
+    is no speculative fallback tree beyond the existing dynamic loop.
+    Custom-provider support and reasoning-effort sentinel handling are
+    preserved.
 
     Args:
         available_providers: List of provider names that have API keys configured.
         preferred_provider: Optional explicitly preferred provider. Tried first.
 
     Returns:
-        Tuple of (model_id, None, provider_name) — reasoning_effort is None because
-        global user reasoning_effort is applied in api_client._make_request (these
-        models are NOT in INTERMEDIATE_AGENT_REGISTRY). provider_name is the provider
-        from which the model was selected.
+        Tuple of (model_id, None, provider_name).
 
     Raises:
         ValueError: If no orchestrator model available from any configured provider.
     """
-    from config.provider_models import get_role_models
+    from config.provider_models import (
+        get_role_models,
+        get_role_override,
+        get_provider_models,
+    )
+
+    # Role override wins ONLY with verified catalogue membership.
+    try:
+        _override = get_role_override("orchestrator")
+    except Exception:
+        _override = None
+    if _override:
+        try:
+            _ov_provider = _override.get("provider")
+            _ov_model = _override.get("model")
+            _override_valid = False
+            if _ov_provider in (available_providers or []) and _ov_model:
+                try:
+                    _catalogue = get_provider_models(_ov_provider) or []
+                except Exception:
+                    _catalogue = []
+                for _item in _catalogue:
+                    try:
+                        if _item and _item[0] == _ov_model:
+                            _override_valid = True
+                            break
+                    except Exception:
+                        continue
+            if _override_valid:
+                return (_ov_model, None, _ov_provider)
+        except Exception:
+            pass
 
     # Build ordered provider list: preferred first, then priority, then remaining
     priority = ["deepseek", "glm", "qwencloud", "opencode_go", "openrouter", "routerai"]
@@ -290,26 +341,65 @@ def get_orchestrator_model_for_agent(available_providers: list, preferred_provid
     raise ValueError("No orchestrator model available from any configured provider")
 
 
+
+
+
 def get_generator_model_for_agent(available_providers: list, preferred_provider: Optional[str] = None) -> Tuple[str, Optional[str], Optional[str]]:
     """Select a generator-tier model for the code_generator agent.
 
-    Uses get_role_models(provider, "generator") from config.provider_models to select
-    from generator model lists. Same priority order and iteration logic as
-    get_orchestrator_model_for_agent, with preferred_provider tried first.
+    Reads ``get_role_override("generator")`` first. The override wins ONLY
+    when its provider is in ``available_providers``, its model ID is
+    non-empty, AND that exact model ID appears as ``item[0]`` in
+    ``get_provider_models(provider)`` — custom models added through the
+    CLI/TUI are included because ``get_provider_models`` merges the user
+    overlay. A missing, malformed, stale, or unavailable override silently
+    falls through to the existing ordered
+    ``get_role_models(provider, "generator")`` loop. Exceptions from
+    override or catalogue lookup are treated as "no valid override"; there
+    is no speculative fallback tree beyond the existing dynamic loop.
 
     Args:
         available_providers: List of provider names that have API keys configured.
         preferred_provider: Optional explicitly preferred provider. Tried first.
 
     Returns:
-        Tuple of (model_id, None, provider_name) — reasoning_effort is None because
-        global user reasoning_effort is applied in api_client._make_request.
-        provider_name is the provider from which the model was selected.
+        Tuple of (model_id, None, provider_name).
 
     Raises:
         ValueError: If no generator model available from any configured provider.
     """
-    from config.provider_models import get_role_models
+    from config.provider_models import (
+        get_role_models,
+        get_role_override,
+        get_provider_models,
+    )
+
+    # Role override wins ONLY with verified catalogue membership.
+    try:
+        _override = get_role_override("generator")
+    except Exception:
+        _override = None
+    if _override:
+        try:
+            _ov_provider = _override.get("provider")
+            _ov_model = _override.get("model")
+            _override_valid = False
+            if _ov_provider in (available_providers or []) and _ov_model:
+                try:
+                    _catalogue = get_provider_models(_ov_provider) or []
+                except Exception:
+                    _catalogue = []
+                for _item in _catalogue:
+                    try:
+                        if _item and _item[0] == _ov_model:
+                            _override_valid = True
+                            break
+                    except Exception:
+                        continue
+            if _override_valid:
+                return (_ov_model, None, _ov_provider)
+        except Exception:
+            pass
 
     # Build ordered provider list: preferred first, then priority, then remaining
     priority = ["deepseek", "glm", "qwencloud", "opencode_go", "openrouter", "routerai"]
@@ -330,6 +420,9 @@ def get_generator_model_for_agent(available_providers: list, preferred_provider:
             return (models[0][0], None, provider)
 
     raise ValueError("No generator model available from any configured provider")
+
+
+
 
 
 def get_orchestrator_models_3level(available_providers: list, preferred_provider: Optional[str] = None) -> Tuple[Dict[str, str], Optional[str]]:
@@ -393,3 +486,52 @@ def get_orchestrator_models_3level(available_providers: list, preferred_provider
         simple = medium = complex_m = model_ids[0]
 
     return ({"simple": simple, "medium": medium, "complex": complex_m}, selected_provider)
+
+# ============================================================================
+# ROLE LABELS, CONFIGURABLE ROLES AND VIRTUAL-ROLE EXPANSION
+# ============================================================================
+
+ROLE_LABELS: Dict[str, str] = {
+    "router": "Маршрутизатор запросов",
+    "validator_small": "Валидатор (малая модель)",
+    "validator_large": "Валидатор (большая модель)",
+    "syntax_fixer_a": "Исправитель синтаксиса A",
+    "syntax_fixer_b": "Исправитель синтаксиса B",
+    "index_builder_qwen": "Построитель индекса (Qwen)",
+    "index_builder_deepseek": "Построитель индекса (DeepSeek)",
+    "compressor": "Компрессор истории",
+    "context_manager": "Менеджер контекста",
+    "tester_translator": "Переводчик тестировщика",
+    "translator": "Переводчик",
+    "project_map": "Карта проекта",
+    "index_updater": "Обновитель индекса",
+    "orchestrator": "Оркестратор",
+    "generator": "Генератор кода",
+    "indexer": "Индексация (группа)",
+}
+
+
+def list_configurable_roles() -> List[str]:
+    """Ordered list of all configurable roles for UI menus.
+
+    Returns every ``INTERMEDIATE_AGENT_REGISTRY`` key in registry order, then
+    ``orchestrator``, ``generator`` and ``indexer``. Pure and never raises.
+    """
+    roles: List[str] = list(INTERMEDIATE_AGENT_REGISTRY.keys())
+    for _extra in ("orchestrator", "generator", "indexer"):
+        if _extra not in roles:
+            roles.append(_extra)
+    return roles
+
+
+def expand_role_override_targets(role_name: str) -> List[str]:
+    """Expand a virtual role into its concrete override target names.
+
+    ``"indexer"`` -> ``["index_builder_qwen", "index_builder_deepseek", "index_updater"]``;
+    any other name -> ``[role_name]``; empty/None -> ``[]``. Never raises.
+    """
+    if not role_name:
+        return []
+    if role_name == "indexer":
+        return ["index_builder_qwen", "index_builder_deepseek", "index_updater"]
+    return [role_name]

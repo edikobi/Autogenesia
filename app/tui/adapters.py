@@ -9,6 +9,7 @@ HistoryManager и состоянием воркспейса.
 """
 
 from __future__ import annotations
+from app.utils.file_types import FileTypeDetector
 
 import asyncio
 import logging
@@ -130,7 +131,12 @@ class HistoryAdapter:
         current_query: str = "",
         active_model: Optional[str] = None,
     ) -> List[Dict[str, str]]:
-        """Загрузить историю сессии в формате List[Dict[str, str]]."""
+        """Загрузить историю сессии в формате List[Dict[str, str]].
+
+        When a stored Message.metadata carries ``image_data_url`` the URL is
+        attached as a backward-compatible extra key so higher layers can build
+        OpenAI parts; content stays a plain string.
+        """
         try:
             result = await self.history_manager.get_session_history(thread_id, current_query, active_model)
         except Exception as e:
@@ -144,7 +150,11 @@ class HistoryAdapter:
                 content = "\n".join(str(item) for item in content)
             elif isinstance(content, dict):
                 content = str(content)
-            history.append({"role": str(getattr(msg, "role", "user")), "content": content})
+            entry: Dict[str, str] = {"role": str(getattr(msg, "role", "user")), "content": content}
+            meta = getattr(msg, "metadata", None) or {}
+            if isinstance(meta, dict) and meta.get("image_data_url"):
+                entry["image_data_url"] = str(meta["image_data_url"])
+            history.append(entry)
         return history
 
     async def rename_conversation(self, thread_id: str, new_title: str) -> bool:
@@ -266,18 +276,55 @@ class HistoryAdapter:
         return await self.history_manager.add_message(thread_id, role, content, tokens, metadata=metadata)
 
     async def attach_files(self, thread_id: str, paths: List[str]) -> List[str]:
-        """Прикрепить файлы к треду как user-сообщения с метаданными файлов."""
+        """Прикрепить файлы к треду как user-сообщения с метаданными файлов.
+
+        Images are stored as a text-only placeholder with the data URL kept in
+        metadata (never inline base64 in content). When no data URL is
+        produced (SVG / unsupported / read failure), the file falls through to
+        the text attachment path so SVG XML source is still attached.
+        """
         saved: List[str] = []
         for raw in paths or []:
             path = Path(os.path.expanduser(str(raw).strip().strip("\"'")))
             if not path.is_file():
                 logger.warning(f"attach_files: not a file: {path}")
                 continue
+
+            filename = path.name
+
+            # Image detection via the single source of truth.
+            detector = FileTypeDetector()
+            try:
+                ft = detector.detect(str(path))
+            except Exception:
+                ft = "other"
+
+            if isinstance(ft, str) and detector.is_image(ft):
+                try:
+                    from app.utils.file_parser import build_image_data_url
+                    data_url = build_image_data_url(str(path))
+                except Exception:
+                    data_url = None
+                if data_url:
+                    message = f"[Прикреплённое изображение: {filename}]"
+                    metadata = {
+                        "type": "attached_file",
+                        "filename": filename,
+                        "file_type": "image",
+                        "image_data_url": data_url,
+                    }
+                    try:
+                        await self.save_message(thread_id, "user", message, metadata=metadata)
+                        saved.append(filename)
+                    except Exception as e:
+                        logger.warning(f"attach_files: save failed for {filename}: {e}")
+                    continue
+                # No data URL (SVG / unsupported / read failure) → text path.
+
             parsed = await asyncio.to_thread(self._read_file_content_sync, path)
             if parsed is None:
                 continue
             content, file_type = parsed
-            filename = path.name
             message = f"[Прикреплённый файл: {filename}]\nТип: {file_type}\n---\n{content[:100000]}"
             metadata = {"type": "attached_file", "filename": filename, "file_type": file_type}
             try:

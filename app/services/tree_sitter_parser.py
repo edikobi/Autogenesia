@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Optional, List, Tuple, Iterator, Any, Dict
+from typing import Optional, List, Tuple, Any, Dict
 from enum import Enum
 from pathlib import Path
 
@@ -38,6 +38,8 @@ class MultiLanguageChunk:
     tokens: int
     content: str
     language: str  # "javascript", "typescript", "go", "java"
+    signature: str = ""  # Normalized parameter/return signature for overloaded Java/TS methods
+
 
 def _get_parser():
     """Ленивая инициализация Tree-sitter парсера."""
@@ -725,7 +727,7 @@ class MultiLanguageParser:
     LANGUAGE_CONFIGS: Dict[str, Dict] = {
         'javascript': {
             'module': 'tree_sitter_javascript',
-            'extensions': ['.js', '.jsx', '.mjs'],
+            'extensions': ['.js', '.jsx', '.mjs', '.cjs'],
             'function_types': ['function_declaration', 'generator_function_declaration', 'method_definition', 'function_expression', 'arrow_function',],
             'class_types': ['class_declaration'],
             'body_type': 'statement_block',
@@ -733,7 +735,7 @@ class MultiLanguageParser:
         'typescript': {
             'module': 'tree_sitter_typescript',
             'attr': 'language_typescript',
-            'extensions': ['.ts', '.tsx'],
+            'extensions': ['.ts', '.tsx', '.cts', '.mts'],
             'function_types': ['function_declaration', 'generator_function_declaration', 'method_definition', 'function_expression', 'arrow_function',],
             'class_types': ['class_declaration', 'interface_declaration', 'type_alias_declaration', 'enum_declaration'],
             'body_type': 'statement_block',
@@ -865,32 +867,104 @@ class MultiLanguageParser:
         return self.get_language_for_file(file_path) is not None
 
     def chunk_file(self, file_path: str, language: str) -> List[MultiLanguageChunk]:
-        """Parse file and extract chunks (classes, functions, etc.) using tree-sitter"""
+        """Parse file on disk and extract chunks (classes, functions, etc.).
+
+        Reads bytes from disk, returns [] on OSError/FileNotFoundError/
+        PermissionError. All parsing is delegated to ``chunk_source``.
+        """
         try:
             with open(file_path, 'rb') as f:
                 source_bytes = f.read()
         except (FileNotFoundError, PermissionError, OSError) as e:
             logger.warning(f"Cannot read {file_path}: {e}")
             return []
-        
+
         try:
-            parser, lang_obj = self._get_parser_for_language(language)
-        except ValueError as e:
-            logger.warning(f"No parser for {language}: {e}")
+            source_code = source_bytes.decode('utf-8', errors='ignore')
+        except Exception as e:
+            logger.warning(f"Cannot decode {file_path}: {e}")
             return []
-        
+
+        return self.chunk_source(source_code, language, file_path)
+
+    def chunk_source(self, source_code: str, language: str, file_path: str) -> List[MultiLanguageChunk]:
+        """Parse a UTF-8 source string and return chunks (no filesystem I/O).
+
+        Never raises: on unsupported language or any parse failure a file-level
+        chunk is returned. ``file_path`` is used solely as chunk metadata and may
+        be a VFS-relative path.
+        """
+        try:
+            source_bytes = source_code.encode('utf-8')
+        except Exception:
+            source_bytes = b""
+
+        try:
+            parser, _lang_obj = self._get_parser_for_language(language)
+        except Exception as e:
+            logger.warning(f"No parser for {language}: {e}")
+            return [self._create_file_level_chunk(file_path, source_bytes, language)]
+
         try:
             tree = parser.parse(source_bytes)
         except Exception as e:
             logger.warning(f"Parse error in {file_path}: {e}")
             return [self._create_file_level_chunk(file_path, source_bytes, language)]
-        
-        chunks = self._extract_chunks_from_tree(tree, source_bytes, file_path, language)
-        
+
+        try:
+            chunks = self._extract_chunks_from_tree(tree, source_bytes, file_path, language)
+        except Exception as e:
+            logger.warning(f"Chunk extraction failed in {file_path}: {e}")
+            chunks = []
+
         if not chunks:
-            chunks = [self._create_file_level_chunk(file_path, source_bytes, language)]
-        
+            return [self._create_file_level_chunk(file_path, source_bytes, language)]
+
+        try:
+            from app.utils.token_counter import TokenCounter
+            _tc = TokenCounter()
+        except Exception:
+            _tc = None
+
+        for chunk in chunks:
+            try:
+                if _tc is not None:
+                    chunk.tokens = _tc.count(chunk.content)
+                else:
+                    chunk.tokens = len(chunk.content.split())
+            except Exception:
+                try:
+                    chunk.tokens = len(chunk.content.split())
+                except Exception:
+                    chunk.tokens = 0
+
         return chunks
+
+    def _extract_java_signature(self, node, source_bytes: bytes) -> str:
+        """Build a normalized parameter-type signature for Java overloads."""
+        params: List[str] = []
+        try:
+            for child in node.children:
+                if child.type == 'formal_parameters':
+                    for param in child.children:
+                        if param.type in ('formal_parameter', 'spread_parameter', 'receiver_parameter'):
+                            type_node = None
+                            try:
+                                type_node = param.child_by_field_name('type')
+                            except Exception:
+                                type_node = None
+                            if type_node is None:
+                                for pc in param.children:
+                                    if 'type' in pc.type:
+                                        type_node = pc
+                                        break
+                            if type_node is not None:
+                                params.append(source_bytes[type_node.start_byte:type_node.end_byte].decode('utf-8', errors='ignore'))
+                            else:
+                                params.append(source_bytes[param.start_byte:param.end_byte].decode('utf-8', errors='ignore'))
+        except Exception:
+            return ""
+        return '(' + ','.join(params) + ')'
 
     def _extract_chunks_from_tree(self, tree, source_bytes: bytes, file_path: str, language: str) -> List[MultiLanguageChunk]:
         """Walk tree and extract chunks matching language config"""
@@ -926,10 +1000,81 @@ class MultiLanguageParser:
         return chunks
 
     def _walk_tree(self, node, source_bytes: bytes, file_path: str, language: str, config: Dict, chunks: List[MultiLanguageChunk], parent_name: Optional[str] = None):
-        """Recursively walk tree and extract chunks"""
+        """Recursively walk tree and extract chunks (preserving successful paths).
+
+        Extended for JS/TS export/arrow unwrapping, TS interface/type/enum,
+        Go multi type_spec emission, Java constructor + overload signatures.
+        """
         class_types = config.get("class_types", [])
         function_types = config.get("function_types", [])
-    
+        js_langs = ('javascript', 'typescript', 'tsx', 'jsx')
+
+        # JS/TS: unwrap export_statement / export_default_declaration
+        if language in js_langs and node.type in ('export_statement', 'export_default_declaration'):
+            found_extracted = False
+            for child in node.children:
+                if child.type in class_types or child.type in function_types:
+                    self._walk_tree(child, source_bytes, file_path, language, config, chunks, parent_name=parent_name)
+                    found_extracted = True
+                elif child.type in ('lexical_declaration', 'variable_declaration'):
+                    self._walk_tree(child, source_bytes, file_path, language, config, chunks, parent_name=parent_name)
+                    found_extracted = True
+            if found_extracted:
+                return
+            for child in node.children:
+                self._walk_tree(child, source_bytes, file_path, language, config, chunks, parent_name=parent_name)
+            return
+
+        # JS/TS: lexical_declaration / variable_declaration containing arrow/function
+        if language in js_langs and node.type in ('lexical_declaration', 'variable_declaration'):
+            emitted = False
+            for vd in node.children:
+                if vd.type != 'variable_declarator':
+                    continue
+                name_node = None
+                value_node = None
+                try:
+                    name_node = vd.child_by_field_name('name')
+                    value_node = vd.child_by_field_name('value')
+                except Exception:
+                    name_node = None
+                if name_node is None or value_node is None:
+                    continue
+                is_func = False
+                if value_node.type in ('function_expression', 'arrow_function'):
+                    is_func = True
+                elif value_node.type == 'call_expression':
+                    def _contains_func(n):
+                        if n.type in ('function_expression', 'arrow_function'):
+                            return True
+                        for c in n.children:
+                            if _contains_func(c):
+                                return True
+                        return False
+                    if _contains_func(value_node):
+                        is_func = True
+                if not is_func:
+                    continue
+                name = source_bytes[name_node.start_byte:name_node.end_byte].decode('utf-8', errors='ignore')
+                if not name:
+                    continue
+                content = self._get_node_content(vd, source_bytes)
+                kind = "method" if parent_name else "function"
+                chunks.append(MultiLanguageChunk(
+                    file_path=file_path,
+                    kind=kind,
+                    name=name,
+                    parent=parent_name,
+                    start_line=vd.start_point[0] + 1,
+                    end_line=vd.end_point[0] + 1,
+                    tokens=len(content.split()),
+                    content=content,
+                    language=language,
+                ))
+                emitted = True
+            if emitted:
+                return
+
         if node.type in class_types:
             name = self._extract_node_name(node, source_bytes, language)
             if name:
@@ -949,21 +1094,24 @@ class MultiLanguageParser:
                 for child in node.children:
                     self._walk_tree(child, source_bytes, file_path, language, config, chunks, parent_name=name)
                 return
-    
+
         elif node.type in function_types:
             name = self._extract_node_name(node, source_bytes, language)
             if name:
                 content = self._get_node_content(node, source_bytes)
                 kind = "method" if parent_name else "function"
-                
+
                 # [Go Specific] Strictly isolated override for Go method receivers
-                # We re-assign local variables ONLY for Go to keep the following call identical to original
                 if language == 'go' and node.type == 'method_declaration':
                     receiver_type = self._get_go_receiver_type(node, source_bytes)
                     if receiver_type:
                         parent_name = receiver_type
                         kind = "method"
-                
+
+                signature = ""
+                if language == 'java' and node.type in ('method_declaration', 'constructor_declaration'):
+                    signature = self._extract_java_signature(node, source_bytes)
+
                 chunks.append(MultiLanguageChunk(
                     file_path=file_path,
                     kind=kind,
@@ -973,10 +1121,35 @@ class MultiLanguageParser:
                     end_line=node.end_point[0] + 1,
                     tokens=len(content.split()),
                     content=content,
-                    language=language
+                    language=language,
+                    signature=signature
                 ))
                 return
-    
+
+        # Go: type_declaration with multiple type_spec children — emit one chunk per spec.
+        if language == 'go' and node.type == 'type_declaration':
+            try:
+                type_specs = [c for c in node.children if c.type == 'type_spec']
+            except Exception:
+                type_specs = []
+            if len(type_specs) > 1:
+                for spec in type_specs:
+                    spec_name = self._extract_node_name(spec, source_bytes, language)
+                    if spec_name:
+                        spec_content = self._get_node_content(spec, source_bytes)
+                        chunks.append(MultiLanguageChunk(
+                            file_path=file_path,
+                            kind="class",
+                            name=spec_name,
+                            parent=parent_name,
+                            start_line=spec.start_point[0] + 1,
+                            end_line=spec.end_point[0] + 1,
+                            tokens=len(spec_content.split()),
+                            content=spec_content,
+                            language=language,
+                        ))
+                return
+
         # Recursively process children
         for child in node.children:
             self._walk_tree(child, source_bytes, file_path, language, config, chunks, parent_name=parent_name)
@@ -1031,64 +1204,118 @@ class MultiLanguageParser:
     def _extract_node_name(self, node, source_bytes: bytes, language: Optional[str] = None) -> Optional[str]:
         """
         Extract identifier name from node with language-aware logic.
-    
+
         Handles language-specific node structures:
         - Java method_declaration: method name is the last identifier before parameter_list
         - Go method_declaration: method name is the identifier not inside parameter_list
-        - Go type_declaration: name is inside first type_spec child
+        - Go type_declaration / type_spec: name is inside first identifier
+        - JS/TS interface/type_alias/enum: declared name identifier
+        - constructor_declaration: name via parent class or identifier fallback
+        - variable_declarator: name field
         - Other languages: first identifier child (default behavior)
-    
-        Args:
-            node: Tree-sitter node
-            source_bytes: Source code as bytes
-            language: Optional language hint for language-specific logic
-        
-        Returns:
-            Identifier string or None if not found
-        """
-        # Default behavior: return first identifier or property_identifier or type_identifier child
-        if node.type != 'method_declaration' and node.type != 'type_declaration':
-            for child in node.children:
-                if child.type in ("identifier", "property_identifier", "type_identifier"):
-                    return source_bytes[child.start_byte:child.end_byte].decode('utf-8', errors='ignore')
-            return None
-    
-        # Special handling for method_declaration (Java and Go)
-        if node.type == 'method_declaration':
-            # Go-specific: method name is field_identifier (not the last identifier which is the return type)
-            if language == 'go':
-                for child in node.children:
-                    if child.type == 'field_identifier':
-                        return source_bytes[child.start_byte:child.end_byte].decode('utf-8', errors='ignore')
-                # No field_identifier found — fall through to general logic as safety fallback
 
-            # General logic for Java and other languages
-            # Collect all identifier nodes (direct children only)
-            identifiers = []
-            for child in node.children:
-                if child.type in ('identifier', 'field_identifier', 'type_identifier'):
-                    identifiers.append(child)
-        
-            if identifiers:
-                # Return the LAST identifier (method name is always last before parameter_list)
-                last_identifier = identifiers[-1]
-                return source_bytes[last_identifier.start_byte:last_identifier.end_byte].decode('utf-8', errors='ignore')
-        
+        Returns None when no name is resolvable; never raises.
+        """
+        try:
+            node_type = getattr(node, 'type', '')
+
+            # variable_declarator: use the "name" field.
+            if node_type == 'variable_declarator':
+                try:
+                    name_node = node.child_by_field_name('name')
+                except Exception:
+                    name_node = None
+                if name_node is not None:
+                    return source_bytes[name_node.start_byte:name_node.end_byte].decode('utf-8', errors='ignore')
+                for child in node.children:
+                    if child.type in ('identifier', 'property_identifier'):
+                        return source_bytes[child.start_byte:child.end_byte].decode('utf-8', errors='ignore')
+                return None
+
+            # TS interface/type_alias/enum — declared name identifier
+            if node_type in ('interface_declaration', 'type_alias_declaration', 'enum_declaration'):
+                try:
+                    name_node = node.child_by_field_name('name')
+                except Exception:
+                    name_node = None
+                if name_node is not None:
+                    return source_bytes[name_node.start_byte:name_node.end_byte].decode('utf-8', errors='ignore')
+                for child in node.children:
+                    if child.type in ('identifier', 'type_identifier', 'property_identifier'):
+                        return source_bytes[child.start_byte:child.end_byte].decode('utf-8', errors='ignore')
+                return None
+
+            # constructor_declaration: name field or identifier; fallback to enclosing class
+            if node_type == 'constructor_declaration':
+                try:
+                    name_node = node.child_by_field_name('name')
+                except Exception:
+                    name_node = None
+                if name_node is not None:
+                    return source_bytes[name_node.start_byte:name_node.end_byte].decode('utf-8', errors='ignore')
+                for child in node.children:
+                    if child.type in ('identifier', 'type_identifier'):
+                        return source_bytes[child.start_byte:child.end_byte].decode('utf-8', errors='ignore')
+                parent = getattr(node, 'parent', None)
+                while parent is not None:
+                    if getattr(parent, 'type', '') in ('class_declaration', 'record_declaration', 'enum_declaration'):
+                        try:
+                            pn = parent.child_by_field_name('name')
+                        except Exception:
+                            pn = None
+                        if pn is not None:
+                            return source_bytes[pn.start_byte:pn.end_byte].decode('utf-8', errors='ignore')
+                        for c in parent.children:
+                            if c.type in ('identifier', 'type_identifier'):
+                                return source_bytes[c.start_byte:c.end_byte].decode('utf-8', errors='ignore')
+                        break
+                    parent = getattr(parent, 'parent', None)
+                return None
+
+            # Default behavior: return first identifier/property_identifier/type_identifier child
+            if node_type != 'method_declaration' and node_type != 'type_declaration' and node_type != 'type_spec':
+                for child in node.children:
+                    if child.type in ("identifier", "property_identifier", "type_identifier"):
+                        return source_bytes[child.start_byte:child.end_byte].decode('utf-8', errors='ignore')
+                return None
+
+            # Special handling for method_declaration (Java and Go)
+            if node_type == 'method_declaration':
+                # Go-specific: method name is field_identifier
+                if language == 'go':
+                    for child in node.children:
+                        if child.type == 'field_identifier':
+                            return source_bytes[child.start_byte:child.end_byte].decode('utf-8', errors='ignore')
+                    # Fall through to general logic
+
+                identifiers = []
+                for child in node.children:
+                    if child.type in ('identifier', 'field_identifier', 'type_identifier'):
+                        identifiers.append(child)
+                if identifiers:
+                    last_identifier = identifiers[-1]
+                    return source_bytes[last_identifier.start_byte:last_identifier.end_byte].decode('utf-8', errors='ignore')
+                return None
+
+            # Special handling for type_declaration / type_spec (Go class equivalent)
+            if node_type == 'type_declaration':
+                for child in node.children:
+                    if child.type == 'type_spec':
+                        for spec_child in child.children:
+                            if spec_child.type in ('identifier', 'type_identifier'):
+                                return source_bytes[spec_child.start_byte:spec_child.end_byte].decode('utf-8', errors='ignore')
+                return None
+
+            if node_type == 'type_spec':
+                for spec_child in node.children:
+                    if spec_child.type in ('identifier', 'type_identifier'):
+                        return source_bytes[spec_child.start_byte:spec_child.end_byte].decode('utf-8', errors='ignore')
+                return None
+
             return None
-    
-        # Special handling for type_declaration (Go class equivalent)
-        if node.type == 'type_declaration':
-            # Find first type_spec child
-            for child in node.children:
-                if child.type == 'type_spec':
-                    # Find first identifier or type_identifier in type_spec
-                    for spec_child in child.children:
-                        if spec_child.type in ('identifier', 'type_identifier'):
-                            return source_bytes[spec_child.start_byte:spec_child.end_byte].decode('utf-8', errors='ignore')
-        
+        except Exception as e:
+            logger.debug(f"_extract_node_name failed: {e}")
             return None
-    
-        return None
 
     def _get_node_content(self, node, source_bytes: bytes) -> str:
         """Get source code content of node"""
@@ -1145,36 +1372,46 @@ class MultiLanguageParser:
                     target_types = function_types
                 elif element_type == 'class':
                     target_types = class_types
+                elif element_type == 'all':
+                    target_types = class_types + function_types
                 else:
                     target_types = function_types
         
-                # Helper to find node by name
-                def find_node(node, target_name, types, current_parent=None):
+                # Helper to collect all matching nodes
+                all_found = []
+
+                def find_all(node, target_name, types, current_parent=None):
                     node_name = None
                     is_class = node.type in class_types
                     is_target_type = node.type in types
-            
+
                     if is_class or is_target_type:
                         node_name = self._extract_node_name(node, source_bytes, language)
-            
+
                     next_parent = node_name if is_class else current_parent
-            
+
                     if is_target_type and node_name == target_name:
                         if parent_name is None or current_parent == parent_name:
-                            return node
-            
+                            all_found.append((node, is_class))
+
                     for child in node.children:
-                        result = find_node(child, target_name, types, next_parent)
-                        if result:
-                            return result
-            
-                    return None
-        
+                        find_all(child, target_name, types, next_parent)
+
                 # Find the element
-                found_node = find_node(tree.root_node, element_name, target_types)
-        
-                if not found_node:
+                find_all(tree.root_node, element_name, target_types)
+
+                if not all_found:
                     return None
+
+                # Prefer a class-kind node when a bare name collides with a
+                # constructor method of the same name.
+                found_node = None
+                if len(all_found) > 1:
+                    class_matches = [n for (n, is_c) in all_found if is_c]
+                    if class_matches:
+                        found_node = class_matches[0]
+                if found_node is None:
+                    found_node = all_found[0][0]
         
                 # Extract content
                 content = source_bytes[found_node.start_byte:found_node.end_byte].decode('utf-8', errors='ignore')

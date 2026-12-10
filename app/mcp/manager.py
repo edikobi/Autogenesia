@@ -8,9 +8,18 @@ driven through ``asyncio.run_coroutine_threadsafe(...).result(timeout)``.
 
 from __future__ import annotations
 
+
+def _MCP_ARTIFACT_ROOT() -> str:
+    """Best-effort project directory used for MCP artifact storage."""
+    try:
+        return os.getcwd()
+    except Exception:
+        return "."
+
 import asyncio
 import atexit
 import logging
+import os
 import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,7 +28,15 @@ from app.mcp.config_store import (
     load_servers,
     save_servers,
     validate_server_entry,
+    normalize_command_entry,
 )
+from app.mcp.bootstrap import (
+    ensure_mcp_sdk,
+    resolve_launcher_extended,
+    uv_install_hint,
+    SDK_INSTALL_HINT,
+)
+from app.mcp.artifacts import save_artifact
 
 logger = logging.getLogger(__name__)
 
@@ -48,14 +65,14 @@ def _prefixed_tool_name(server: str, native_name: str, used: set) -> str:
     return candidate
 
 
-def _render_content(result: Any) -> str:
+def _render_content(result: Any, project_dir: Optional[str] = None, server: str = "", tool: str = "", arguments: Optional[Dict[str, Any]] = None) -> str:
     """Render ``result.content`` into a complete plain-text string.
 
-    ``TextContent`` is emitted verbatim. ``ImageContent`` / ``AudioContent`` /
-    ``EmbeddedResource`` are replaced by a textual descriptor — the visual
-    payload is unsupported but the MCP reply never breaks. The result is not
-    truncated: whatever the MCP server returned is returned to the model in
-    full, with no character/token limits imposed by the manager.
+    ``TextContent`` is emitted verbatim (never truncated). Non-text items
+    (``ImageContent`` / ``AudioContent`` / ``EmbeddedResource``) are saved as
+    project-local artifacts; when a path is obtained, ``saved_path=...`` is
+    appended to the descriptor. On saving failure the original descriptor is
+    kept untouched. Callable as ``_render_content(result)`` (backward compatible).
     """
     parts: List[str] = []
     contents = getattr(result, "content", None) or []
@@ -86,11 +103,40 @@ def _render_content(result: Any) -> str:
         if data is None and resource is not None:
             data = getattr(resource, "text", None) or getattr(resource, "blob", None)
         if data is not None:
-            descriptor_bits.append(f"size={len(str(data))}")
+            try:
+                descriptor_bits.append(f"size={len(str(data))}")
+            except Exception:
+                pass
+
+        # Persist artifact (best-effort) and append saved_path when obtained
+        saved_path = ""
+        try:
+            _proj = project_dir
+            if not _proj:
+                try:
+                    _proj = _MCP_ARTIFACT_ROOT()
+                except Exception:
+                    _proj = os.getcwd()
+            saved_path = save_artifact(
+                project_dir=_proj,
+                server=server or "server",
+                tool=tool or item_type,
+                data=data,
+                mime=mime or "",
+                text=None,
+                arguments=arguments,
+            )
+        except Exception as exc:
+            logger.debug(f"artifact save skipped: {exc}")
+            saved_path = ""
+
+        if saved_path:
+            descriptor_bits.append(f"saved_path={saved_path}")
 
         parts.append(f"[нетекстовый контент: {', '.join(descriptor_bits)}]")
 
     return "\n".join(parts)
+
 
 
 
@@ -133,22 +179,104 @@ def _format_error(message: str) -> str:
     )
 
 
+
+def _server_signature(entry: Dict[str, Any]) -> Tuple:
+    """Compute a duplicate-detection identity from a normalized server entry.
+
+    ``stdio`` uses (transport, command.casefold(), args-tuple); http/sse use
+    (transport, url.rstrip('/').casefold()). ``env``/``timeout``/
+    ``target_agents``/``enabled``/``name`` are excluded. Never raises.
+    """
+    try:
+        if not isinstance(entry, dict):
+            return ("invalid",)
+        try:
+            normalized, _ = normalize_command_entry(dict(entry))
+        except Exception:
+            normalized = dict(entry)
+        transport = normalized.get("transport") or "stdio"
+        if transport == "stdio":
+            command = str(normalized.get("command") or "").strip().casefold()
+            args = tuple(str(a) for a in (normalized.get("args") or []))
+            return ("stdio", command, args)
+        url = str(normalized.get("url") or "").strip().rstrip("/").casefold()
+        return (transport, url)
+    except Exception:
+        return ("invalid",)
+
+
 async def _open_session(entry: Dict[str, Any], stack: Any) -> Any:
     """Open a ClientSession with the right transport for ``entry``.
 
     The ``mcp`` SDK is imported lazily here so an absent package does not
-    break module import.
+    break module import. A legacy whole-command-line stored in ``command``
+    is repaired on use via :func:`normalize_command_entry`; the input dict
+    is never mutated.
     """
-    transport = entry.get("transport", "stdio")
+    try:
+        _sdk_ok, _sdk_msg = ensure_mcp_sdk(allow_install=False)
+    except Exception:
+        _sdk_ok, _sdk_msg = True, ""
+    if not _sdk_ok:
+        raise RuntimeError(_sdk_msg)
+
+    # Repair on use: a stored whole command line (e.g. "uvx blenderwright")
+    # is normalized into command + args. The input dict is never mutated.
+    try:
+        effective_entry, _notice = normalize_command_entry(dict(entry))
+    except Exception:
+        effective_entry, _notice = dict(entry), None
+    if _notice:
+        logger.info(f"MCP entry normalized: {_notice}")
+
+    transport = effective_entry.get("transport", "stdio")
 
     if transport == "stdio":
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
+        # Resolve the launcher; a non-empty hint relays an actionable
+        # recommendation (missing mcp SDK / Node.js / uv / pip package).
+        _effective_cmd = effective_entry.get("command") or ""
+        _user_args = list(effective_entry.get("args") or [])
+        _resolved_cmd, _launcher_hint = resolve_launcher_extended(
+            _effective_cmd,
+            _user_args,
+        )
+        if _launcher_hint:
+            _hint = _launcher_hint
+            try:
+                _cmd_name = (_effective_cmd or "").strip().lower()
+                if _cmd_name in ("uv", "uvx") and "pip install uv" not in _hint:
+                    _hint = f"{_hint} {uv_install_hint()}"
+            except Exception:
+                pass
+            raise RuntimeError(_hint)
+
+        _user_env = effective_entry.get("env") or {}
+        try:
+            _safe_env = {str(k): str(v) for k, v in _user_env.items() if v is not None}
+        except Exception:
+            _safe_env = {}
+
+        # Merge with os.environ so PATH/PATHEXT/SystemRoot survive and
+        # node/python remain discoverable by the child process.
+        _merged_env: Dict[str, str] = {**os.environ, **_safe_env}
+        try:
+            from pathlib import Path as _Path
+            _resolved_path = _Path(_resolved_cmd)
+            if _resolved_path.is_absolute() and _resolved_path.is_file():
+                _dirname = str(_resolved_path.parent)
+                _prefix = _dirname + os.pathsep
+                _current_path = str(_merged_env.get("PATH", "") or "")
+                _merged_env["PATH"] = _prefix + _current_path
+        except Exception as exc:
+            logger.debug(f"MCP PATH prefix skipped: {exc}")
+
         params = StdioServerParameters(
-            command=entry.get("command", ""),
-            args=list(entry.get("args", []) or []),
-            env=dict(entry.get("env", {}) or {}) or None,
+            command=_resolved_cmd,
+            args=_user_args,
+            env=_merged_env,
         )
         read, write = await stack.enter_async_context(stdio_client(params))
         return await stack.enter_async_context(ClientSession(read, write))
@@ -166,7 +294,7 @@ async def _open_session(entry: Dict[str, Any], stack: Any) -> Any:
             )
 
         read, write, _get_session_id = await stack.enter_async_context(
-            _streamable_http(entry.get("url", ""))
+            _streamable_http(effective_entry.get("url", ""))
         )
         return await stack.enter_async_context(ClientSession(read, write))
 
@@ -175,11 +303,13 @@ async def _open_session(entry: Dict[str, Any], stack: Any) -> Any:
         from mcp.client.sse import sse_client
 
         read, write = await stack.enter_async_context(
-            sse_client(entry.get("url", ""))
+            sse_client(effective_entry.get("url", ""))
         )
         return await stack.enter_async_context(ClientSession(read, write))
 
     raise ValueError(f"Unsupported transport: {transport}")
+
+
 
 
 class MCPManager:
@@ -276,15 +406,50 @@ class MCPManager:
             logger.warning(f"connect_all failed to schedule: {exc}")
 
     async def _connect_all_async(self) -> None:
-        """Coroutine body of :meth:`connect_all`."""
+        """Coroutine body of :meth:`connect_all`.
+
+        Legacy entries (command = whole command line) are repaired and, when
+        at least one entry actually changed, the repaired list is best-effort
+        persisted once. The connecting loop iterates the repaired entries.
+        """
         servers = load_servers()
+
+        # Repair on connect: apply normalization to each entry and persist
+        # once when anything actually changed. Failures never abort connecting.
+        repaired_servers: List[Dict[str, Any]] = []
+        changed = False
+        for entry in servers:
+            try:
+                normalized, _n = normalize_command_entry(dict(entry))
+                if _n:
+                    changed = True
+                repaired_servers.append(normalized)
+            except Exception:
+                repaired_servers.append(entry)
+        if changed:
+            try:
+                if not save_servers(repaired_servers):
+                    logger.debug(
+                        "_connect_all_async: repaired config save returned False"
+                    )
+            except Exception as exc:
+                logger.debug(
+                    f"_connect_all_async: repaired config save skipped: {exc}"
+                )
+        servers = repaired_servers
+
         if not any(entry.get("enabled", True) for entry in servers):
             return
 
         try:
-            import mcp  # noqa: F401
-        except ImportError:
-            logger.info("mcp package not installed — MCP disabled")
+            _sdk_ok, _sdk_hint = ensure_mcp_sdk(allow_install=False)
+        except Exception:
+            _sdk_ok, _sdk_hint = True, ""
+
+        if not _sdk_ok:
+            logger.warning(
+                f"mcp package not installed — MCP disabled. {_sdk_hint}"
+            )
             return
 
         for entry in servers:
@@ -303,8 +468,8 @@ class MCPManager:
                     "tools": [],
                     "connected": False,
                     "error": str(exc),
-                        "timeout": entry.get("timeout", 60),
-                        "target_agents": entry.get("target_agents", "all"),
+                    "timeout": entry.get("timeout", 60),
+                    "target_agents": entry.get("target_agents", "all"),
                 }
 
     def disconnect_all(self) -> None:
@@ -433,107 +598,424 @@ class MCPManager:
     ) -> str:
         """Coroutine body of :meth:`call_tool`."""
         result = await session.call_tool(native_name, arguments or {})
-        return _render_content(result)
+        # Best-effort project dir for artifact saving; never raises.
+        _proj = None
+        try:
+            _proj = _MCP_ARTIFACT_ROOT()
+        except Exception:
+            try:
+                _proj = os.getcwd()
+            except Exception:
+                _proj = None
+        # Best-effort resolution of server for the current native tool name.
+        _server = ""
+        _tool = native_name or ""
+        try:
+            for prefixed, target in self._reverse_map.items():
+                if target[1] == native_name:
+                    _server = target[0]
+                    break
+        except Exception:
+            _server = ""
+        try:
+            return _render_content(
+                result,
+                project_dir=_proj,
+                server=_server,
+                tool=_tool,
+                arguments=arguments or {},
+            )
+        except Exception:
+            return _render_content(result)
 
     def add_server(self, entry: Dict[str, Any]) -> Tuple[bool, str]:
-        """Validate, persist and (optionally) connect a new server entry."""
+        """Validate, persist and (optionally) connect a new server entry.
+
+        Normalizes the entry first (a pasted whole command line is split
+        into ``command`` + ``args``); the normalized dict is what gets
+        validated/saved. Runs ``ensure_mcp_sdk(allow_install=False)`` before
+        connecting; when the SDK is missing the entry is still saved and an
+        actionable message is returned. Messages name the right remedy for
+        each failure.
+        """
+        try:
+            entry, notice = normalize_command_entry(dict(entry))
+        except Exception:
+            notice = None
+
         servers = load_servers()
         existing_names = [s.get("name", "") for s in servers]
         ok, msg = validate_server_entry(entry, existing_names)
         if not ok:
             return False, msg
 
+        # Duplicate detection by canonical signature; any failure degrades to
+        # the old add path (no duplicate detected).
+        try:
+            new_sig = _server_signature(entry)
+            for existing in servers:
+                try:
+                    existing_sig = _server_signature(existing)
+                except Exception:
+                    continue
+                if existing_sig == new_sig:
+                    _dup_name = str(existing.get("name") or "")
+                    return False, (
+                        f"Такой сервер уже есть под именем «{_dup_name}». "
+                        f"Чтобы включить его, используйте пункт [2]; "
+                        f"чтобы проверить подключение — пункт [4]."
+                    )
+        except Exception as exc:
+            logger.debug(f"add_server duplicate check skipped: {exc}")
+
         servers.append(entry)
         if not save_servers(servers):
-            return False, "Не удалось сохранить конфигурацию"
+            return False, (
+                "Не удалось сохранить конфигурацию: ошибка записи. "
+                "Проверьте права на каталог data/ и повторите."
+            )
 
-        if entry.get("enabled", True):
-            if not self._ensure_thread():
-                return False, "Не удалось запустить фоновый поток MCP"
+        try:
+            _sdk_ok, _sdk_hint = ensure_mcp_sdk(allow_install=False)
+        except Exception:
+            _sdk_ok, _sdk_hint = True, ""
+
+        if not _sdk_ok:
+            _hint_text = _sdk_hint or SDK_INSTALL_HINT
+            return False, (
+                f"Сервер сохранён, но подключение невозможно: {_hint_text} "
+                f"Установите SDK: пункт [5], затем проверьте подключение: пункт [4]."
+            )
+
+        if not entry.get("enabled", True):
+            success_msg = (
+                "Сервер сохранён без подключения (отключён). Включите: пункт [2]."
+            )
+            if notice:
+                success_msg += f" {notice}"
+            return True, success_msg
+
+        if not self._ensure_thread():
+            return False, (
+                "Не удалось запустить фоновый поток MCP. "
+                "Проверьте подключение: пункт [4]."
+            )
+
+        try:
+            timeout = float(entry.get("timeout") or 60) + 30
+            self._run(self._connect_one_async(entry), timeout=timeout)
+        except Exception as exc:
+            text = str(exc)
+            if "No module named 'mcp'" in text or "ModuleNotFoundError" in text:
+                _hint_text = _sdk_hint or SDK_INSTALL_HINT
+                return False, (
+                    f"Сервер сохранён, подключение невозможно: {_hint_text} "
+                    f"Установите SDK: пункт [5], затем проверьте подключение: пункт [4]."
+                )
+            _cmd_name = ""
             try:
-                timeout = float(entry.get("timeout") or 60) + 30
-                self._run(self._connect_one_async(entry), timeout=timeout)
-            except Exception as exc:
-                return False, f"Сервер сохранён, подключение не удалось: {exc}"
+                _cmd_name = str(entry.get("command") or "").strip().lower()
+            except Exception:
+                _cmd_name = ""
+            _text_lower = text.lower()
+            _is_uv = _cmd_name in ("uv", "uvx")
+            _mentions_uv = (
+                "uv/uvx" in _text_lower or "pip install uv" in _text_lower
+            )
+            if _is_uv or _mentions_uv:
+                return False, (
+                    f"Сервер сохранён, подключение не удалось: {exc}. "
+                    f"{uv_install_hint()} Проверьте подключение: пункт [4]."
+                )
+            return False, (
+                f"Сервер сохранён, подключение не удалось: {exc}. "
+                f"Проверьте подключение: пункт [4]."
+            )
 
-        return True, "Сервер успешно добавлен"
+        success_msg = "Сервер успешно добавлен"
+        if notice:
+            success_msg += f". {notice}"
+        success_msg += ". Проверьте подключение: пункт [4]."
+        return True, success_msg
 
-    def remove_server(self, name: str) -> None:
-        """Disconnect the server and remove it from the config."""
-        servers = load_servers()
-        remaining = [s for s in servers if s.get("name") != name]
-        save_servers(remaining)
+    def remove_server(self, name: str) -> Tuple[bool, str]:
+        """Disconnect the server and remove it from the config atomically.
 
+        Removal only reports success after a read-back confirms the name is
+        genuinely gone — the false "Сервер удалён" message is impossible.
+        Works without a running background loop (no ``_ensure_thread``).
+        The canonical stored name (not the caller's argument) is used when
+        disconnecting.
+        """
+        try:
+            from app.mcp.config_store import MCP_CONFIG_PATH as _CFG_PATH
+        except Exception:
+            _CFG_PATH = "data/mcp_servers.json"
+
+        try:
+            servers = load_servers()
+        except Exception as exc:
+            logger.debug(f"remove_server load_servers error: {exc}")
+            servers = []
+
+        target = str(name).strip().casefold()
+
+        def _matches(s: Any) -> bool:
+            """Return True when the config entry's name matches ``target``."""
+            if not isinstance(s, dict):
+                return False
+            return str(s.get("name", "")).strip().casefold() == target
+
+        remaining = [s for s in servers if not _matches(s)]
+
+        if len(remaining) == len(servers):
+            return (
+                False,
+                f"Сервер «{name}» не найден в конфигурации. "
+                f"Возможно, он уже удалён.",
+            )
+
+        # Resolve the canonical stored name BEFORE persisting so the
+        # disconnect call targets the actual stored key, not the raw argument.
+        canonical_name = str(name)
+        for _s in servers:
+            if _matches(_s):
+                try:
+                    canonical_name = str(_s.get("name") or name)
+                except Exception:
+                    canonical_name = str(name)
+                break
+
+        try:
+            write_ok = save_servers(remaining)
+        except Exception as exc:
+            logger.debug(f"remove_server save_servers error: {exc}")
+            write_ok = False
+        if not write_ok:
+            return (
+                False,
+                f"Не удалось удалить сервер «{name}»: ошибка записи "
+                f"{_CFG_PATH}. Проверьте права на каталог data/ и повторите.",
+            )
+
+        # Read-back verification: report a failure if the name is still there.
+        try:
+            verify = load_servers()
+        except Exception as exc:
+            logger.debug(f"remove_server verify error: {exc}")
+            verify = []
+        if any(
+            isinstance(s, dict)
+            and str(s.get("name", "")).strip().casefold() == target
+            for s in verify
+        ):
+            return (
+                False,
+                f"Не удалось удалить сервер «{name}»: ошибка записи "
+                f"{_CFG_PATH}. Проверьте права на каталог data/ и повторите.",
+            )
+
+        # Best-effort disconnect after verified persistence — use the canonical
+        # stored name so case-insensitive callers close the right connection.
         if self._loop is not None:
             try:
-                self._run(self._disconnect_one_async(name), timeout=20)
+                self._run(self._disconnect_one_async(canonical_name), timeout=20)
             except Exception as exc:
                 logger.debug(f"remove_server disconnect error: {exc}")
 
         with self._lock:
-            self._connections.pop(name, None)
+            for key in list(self._connections.keys()):
+                if str(key).strip().casefold() == target:
+                    self._connections.pop(key, None)
             self._reverse_map = {
-                k: v for k, v in self._reverse_map.items() if v[0] != name
+                k: v for k, v in self._reverse_map.items()
+                if str(v[0]).strip().casefold() != target
             }
 
+        return True, f"Сервер «{name}» удалён. Файлы .ai-agent/mcp_outputs/ сохранены."
+
     async def _disconnect_one_async(self, name: str) -> None:
-        """Coroutine body: close a single server's exit stack."""
+        """Coroutine body: close a single server's exit stack (bounded).
+
+        Exact-key lookup first; case-insensitive fallback when the exact key
+        misses. Stack close is awaited under ``asyncio.wait_for(..., 10)``;
+        timeouts and any exceptions are swallowed after a debug log. Never
+        raises and never blocks beyond the 10-second bound.
+        """
         info = self._connections.get(name)
+        matched_key = name
+        if not info:
+            try:
+                _target = str(name).strip().casefold()
+                for key in list(self._connections.keys()):
+                    if str(key).strip().casefold() == _target:
+                        matched_key = key
+                        info = self._connections.get(key)
+                        break
+            except Exception:
+                info = None
         if not info:
             return
         stack = info.get("exit_stack")
-        if stack is not None:
-            try:
-                await stack.aclose()
-            except Exception as exc:
-                logger.debug(f"MCP close error for {name}: {exc}")
+        if stack is None:
+            return
+        try:
+            await asyncio.wait_for(stack.aclose(), timeout=10)
+        except asyncio.TimeoutError:
+            logger.debug(f"MCP close timed out for {matched_key}")
+        except Exception as exc:
+            logger.debug(f"MCP close error for {matched_key}: {exc}")
 
-    def set_enabled(self, name: str, enabled: bool) -> None:
-        """Update ``enabled`` and connect/disconnect accordingly."""
+    def set_enabled(self, name: str, enabled: bool) -> Tuple[bool, str]:
+        """Update ``enabled`` and connect/disconnect accordingly.
+
+        Lookup is tolerant: exact match first, then strip/casefold fallback.
+        The canonical stored name is used for every subsequent operation so
+        ``_connections`` / ``_reverse_map`` are cleaned up correctly even if
+        the caller passes a differently-cased or whitespace-padded name.
+        Persists the flag first; only after persistence is verified does
+        runtime connectivity change. Returns a ``(ok, message)`` tuple and
+        never raises — a failed connect is reported as ``ok=False``.
+        """
         servers = load_servers()
         entry: Optional[Dict[str, Any]] = None
+        canonical_name = str(name)
         for s in servers:
             if s.get("name") == name:
                 s["enabled"] = enabled
                 entry = s
+                try:
+                    canonical_name = str(s.get("name") or name)
+                except Exception:
+                    canonical_name = str(name)
                 break
         if entry is None:
-            return
-        save_servers(servers)
+            _target = str(name).strip().casefold()
+            for s in servers:
+                try:
+                    if str(s.get("name", "")).strip().casefold() == _target:
+                        s["enabled"] = enabled
+                        entry = s
+                        canonical_name = str(s.get("name") or name)
+                        break
+                except Exception:
+                    continue
+        if entry is None:
+            return False, f"Сервер «{name}» не найден в конфигурации."
+
+        try:
+            saved = save_servers(servers)
+        except Exception as exc:
+            logger.debug(f"set_enabled save error: {exc}")
+            saved = False
+        if not saved:
+            return (
+                False,
+                f"Не удалось сохранить состояние сервера «{canonical_name}»: "
+                f"ошибка записи. Повторите.",
+            )
 
         if enabled:
             if not self._ensure_thread():
-                return
-            if self._connections.get(name, {}).get("connected"):
-                return
+                return (
+                    False,
+                    f"Сервер «{canonical_name}» включён в конфиге, но фоновый поток MCP "
+                    f"не запустился. Проверьте подключение: пункт [4].",
+                )
+            if self._connections.get(canonical_name, {}).get("connected"):
+                return (
+                    True,
+                    f"Сервер «{canonical_name}» включён. Нажмите [4], чтобы проверить подключение.",
+                )
             try:
                 timeout = float(entry.get("timeout") or 60) + 30
                 self._run(self._connect_one_async(entry), timeout=timeout)
             except Exception as exc:
-                logger.warning(f"set_enabled(connect) failed for {name}: {exc}")
-        else:
-            if self._loop is not None:
+                logger.warning(
+                    f"set_enabled(connect) failed for {canonical_name}: {exc}"
+                )
+                _effective_cmd = ""
                 try:
-                    self._run(self._disconnect_one_async(name), timeout=20)
-                except Exception as exc:
-                    logger.debug(f"set_enabled(disable) failed for {name}: {exc}")
-            with self._lock:
-                self._connections.pop(name, None)
-                self._reverse_map = {
-                    k: v for k, v in self._reverse_map.items() if v[0] != name
-                }
+                    _norm_copy, _n = normalize_command_entry(dict(entry))
+                    _effective_cmd = str(_norm_copy.get("command") or "").strip().lower()
+                except Exception:
+                    _effective_cmd = str(entry.get("command") or "").strip().lower()
+                _is_uv = _effective_cmd in ("uv", "uvx")
+                _text_lower = str(exc).lower()
+                _mentions_uv = (
+                    "uv/uvx" in _text_lower or "pip install uv" in _text_lower
+                )
+                base_msg = (
+                    f"Сервер «{canonical_name}» включён в конфиге, но подключиться не удалось: "
+                    f"{exc}. Проверьте подключение: пункт [4]."
+                )
+                if _is_uv or _mentions_uv:
+                    base_msg += f" {uv_install_hint()}"
+                return False, base_msg
+            return (
+                True,
+                f"Сервер «{canonical_name}» включён. Нажмите [4], чтобы проверить подключение.",
+            )
+
+        if self._loop is not None:
+            try:
+                self._run(
+                    self._disconnect_one_async(canonical_name), timeout=20
+                )
+            except Exception as exc:
+                logger.debug(
+                    f"set_enabled(disable) failed for {canonical_name}: {exc}"
+                )
+        with self._lock:
+            _target_cf = str(canonical_name).strip().casefold()
+            for key in list(self._connections.keys()):
+                if str(key).strip().casefold() == _target_cf:
+                    self._connections.pop(key, None)
+            self._reverse_map = {
+                k: v for k, v in self._reverse_map.items()
+                if str(v[0]).strip().casefold() != _target_cf
+            }
+        return (
+            True,
+            f"Сервер «{canonical_name}» выключен. Нажмите [1], чтобы добавить другой сервер, "
+            f"или Esc — назад.",
+        )
 
     def test_connection(self, name: str) -> Tuple[bool, str]:
         """Open a throwaway connection, initialize and list tools.
 
-        After the background thread is ensured, verify the loop is actually
-        running before constructing the coroutine — this prevents leaking an
-        un-awaited coroutine if the worker thread died unexpectedly.
+        Runs an ``ensure_mcp_sdk(allow_install=False)`` pre-check first; if the
+        SDK is missing, an actionable error is returned. The stored entry is
+        normalized before use so a legacy whole-command-line also tests
+        cleanly. A uv/uvx hint is appended only when relevant and not already
+        present in the message.
         """
+        try:
+            _sdk_ok, _sdk_hint = ensure_mcp_sdk(allow_install=False)
+        except Exception:
+            _sdk_ok, _sdk_hint = True, ""
+        if not _sdk_ok:
+            return False, f"MCP SDK недоступен: {_sdk_hint}"
+
         servers = load_servers()
         entry = next((s for s in servers if s.get("name") == name), None)
         if entry is None:
+            try:
+                _target_cf = str(name).strip().casefold()
+                entry = next(
+                    (s for s in servers
+                     if str(s.get("name", "")).strip().casefold() == _target_cf),
+                    None,
+                )
+            except Exception:
+                entry = None
+        if entry is None:
             return False, f"Сервер «{name}» не найден"
+
+        try:
+            effective_entry, _notice = normalize_command_entry(dict(entry))
+        except Exception:
+            effective_entry = entry
 
         if not self._ensure_thread():
             return False, "Не удалось запустить фоновый поток MCP"
@@ -542,10 +1024,27 @@ class MCPManager:
             return False, "MCP manager is not running"
 
         try:
-            timeout = float(entry.get("timeout") or 60) + 30
-            return self._run(self._test_connection_async(entry), timeout=timeout)
+            timeout = float(effective_entry.get("timeout") or 60) + 30
+            return self._run(
+                self._test_connection_async(effective_entry), timeout=timeout
+            )
         except Exception as exc:
-            return False, f"Ошибка подключения: {exc}"
+            text = str(exc)
+            if "No module named 'mcp'" in text or "ModuleNotFoundError" in text:
+                return False, f"MCP SDK недоступен: {_sdk_hint}. python -m pip install mcp"
+            message = f"Ошибка подключения: {exc}"
+            try:
+                _cmd_name = str(effective_entry.get("command") or "").strip().lower()
+            except Exception:
+                _cmd_name = ""
+            _is_uv = _cmd_name in ("uv", "uvx")
+            _text_lower = text.lower()
+            _mentions_uv = (
+                "uv/uvx" in _text_lower or "pip install uv" in _text_lower
+            )
+            if (_is_uv or _mentions_uv) and "pip install uv" not in message:
+                message = f"{message} {uv_install_hint()}"
+            return False, message
 
     async def _test_connection_async(
         self, entry: Dict[str, Any]
@@ -570,12 +1069,23 @@ class MCPManager:
                 pass
 
     def status(self) -> List[Dict[str, Any]]:
-        """Return a status snapshot suitable for menu rendering."""
+        """Return a status snapshot suitable for menu rendering.
+
+        Purely additive: every legacy key keeps its meaning; ``command`` and
+        ``args`` expose which launcher is configured — derived from the
+        normalized entry so the menu shows the effective launcher
+        (``command="uvx"``, ``args=["blenderwright"]``) instead of an
+        unusable combined line.
+        """
         servers = load_servers()
         result: List[Dict[str, Any]] = []
         for entry in servers:
             name = entry.get("name", "")
             info = self._connections.get(name, {})
+            try:
+                normalized, _notice = normalize_command_entry(dict(entry))
+            except Exception:
+                normalized = entry
             result.append(
                 {
                     "name": name,
@@ -585,6 +1095,8 @@ class MCPManager:
                     "tool_count": len(info.get("tools", [])),
                     "error": info.get("error"),
                     "target_agents": entry.get("target_agents", "all"),
+                    "command": normalized.get("command") or "",
+                    "args": list(normalized.get("args") or []),
                 }
             )
         return result

@@ -5,6 +5,7 @@ OS calls fail — this module never raises.
 """
 
 from __future__ import annotations
+import json
 
 import logging
 import os
@@ -15,7 +16,7 @@ import tempfile
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -286,7 +287,7 @@ def request_elevation_and_fix(project_dir: str) -> bool:
 def manual_instructions(platform_name: str) -> str:
     """Return Russian step-by-step manual access-repair instructions."""
     if platform_name.startswith("win") or platform_name == "windows":
-        return (
+        base = (
             "Windows 10/11 — инструкция по исправлению прав доступа:\n"
             "1. Закройте редакторы и терминалы, работающие с проектом.\n"
             "2. Откройте «Терминал» (или PowerShell) ОТ ИМЕНИ АДМИНИСТРАТОРА.\n"
@@ -296,8 +297,17 @@ def manual_instructions(platform_name: str) -> str:
             "   Параметры → Конфиденциальность и безопасность → Безопасность "
             "Windows → Защита от вирусов и угроз → Управление защитой от "
             "программ-шантажистов.\n"
-            "5. Добавьте каталог проекта в исключения «Контроль папок»."
+            "5. Добавьте каталог проекта в исключения «Контроль папок».\n"
+            "6. Если не хватает NTFS-прав на каталог, запустите в терминале "
+            "с правами администратора:\n"
+            "   icacls \"<путь_к_проекту>\" /grant \"%USERNAME%:(OI)(CI)F\" /T"
         )
+        extra = ""
+        try:
+            extra = "\n\n" + explain_execution_policy()
+        except Exception:
+            extra = ""
+        return base + extra
     if platform_name == "darwin":
         return (
             "macOS — инструкция по исправлению прав доступа:\n"
@@ -319,6 +329,168 @@ def manual_instructions(platform_name: str) -> str:
         "   sudo chown -R $(whoami) <путь_к_проекту>\n"
         "   sudo chmod -R u+rwX <путь_к_проекту>"
     )
+
+
+
+
+
+def get_powershell_policy() -> dict:
+    """Return current PowerShell ExecutionPolicy scopes as a dict. Never raises.
+
+    Returns ``{"available": bool, "reason": str, "policies": {scope: policy}}``.
+    On non-Windows / absent PowerShell / parse failure returns
+    ``{"available": False, ...}``.
+    """
+    result: dict = {"available": False, "reason": "", "policies": {}}
+    if not sys.platform.startswith("win"):
+        result["reason"] = "Не Windows"
+        return result
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-ExecutionPolicy -List | ConvertTo-Json"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if proc.returncode != 0:
+            result["reason"] = f"PowerShell вернул код {proc.returncode}"
+            return result
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            result["reason"] = "Пустой ответ PowerShell"
+            return result
+        try:
+            data = json.loads(raw)
+        except Exception:
+            result["reason"] = "Не удалось разобрать JSON PowerShell"
+            return result
+        if isinstance(data, dict):
+            data = [data]
+        policies = {}
+        for item in data or []:
+            if isinstance(item, dict):
+                scope = item.get("Scope")
+                policy = item.get("ExecutionPolicy")
+                if scope:
+                    policies[str(scope)] = str(policy) if policy is not None else ""
+        result["policies"] = policies
+        result["available"] = True
+        return result
+    except Exception as e:
+        result["reason"] = str(e)
+        return result
+
+
+def explain_execution_policy() -> str:
+    """Return a Russian step-by-step explanation of ExecutionPolicy. Pure string."""
+    return (
+        "Политика выполнения PowerShell (ExecutionPolicy) определяет, какие сценарии "
+        "разрешено запускать. По умолчанию в Windows часто стоит Restricted — это "
+        "блокирует запуск Activate.ps1 и любых локальных скриптов.\n\n"
+        "Что даёт RemoteSigned:\n"
+        "• Локальные (созданные вами) скрипты запускаются свободно.\n"
+        "• Скачанные из интернета скрипты требуют цифровой подписи.\n\n"
+        "Команда:\n"
+        "  Set-ExecutionPolicy RemoteSigned -Scope CurrentUser\n\n"
+        "Разбор:\n"
+        "• Set-ExecutionPolicy — меняет политику выполнения.\n"
+        "• RemoteSigned — локальные скрипты разрешены, удалённые требуют подписи.\n"
+        "• -Scope CurrentUser — изменение только для текущего пользователя, без "
+        "прав администратора.\n\n"
+        "Требуется явное подтверждение \"y\" перед применением.\n\n"
+        "После смены политики активация: .\\.venv\\Scripts\\Activate.ps1\n\n"
+        "ВАЖНО: пайплайн сам вызывает python.exe из venv по абсолютному пути "
+        "(VirtualFileSystem.get_project_python), поэтому для работы агента активация "
+        "не требуется — она нужна только для ручной работы в терминале."
+    )
+
+
+def enable_local_scripts(project_dir: str) -> Tuple[bool, str]:
+    """Enable remote-signed local scripts for CurrentUser, verify venv activation.
+
+    Windows-only. Runs exactly one ``Set-ExecutionPolicy ... -Scope CurrentUser -Force``
+    command, then performs a separate probe verifying that activation points at
+    ``<project_dir>/.venv``. Never raises.
+    """
+    if not sys.platform.startswith("win"):
+        return False, "Действие доступно только в Windows"
+
+    try:
+        project_path = Path(project_dir or ".").resolve()
+    except Exception:
+        project_path = Path(".").resolve()
+
+    try:
+        venv_path = _find_venv(project_path)
+    except Exception:
+        venv_path = None
+    if not venv_path:
+        return False, "Сначала создайте .venv"
+
+    # Read policy before
+    before = get_powershell_policy()
+    try:
+        _before_str = str(before.get("policies", {}).get("CurrentUser", "неизвестно"))
+    except Exception:
+        _before_str = "неизвестно"
+
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception as e:
+        return False, f"Не удалось выполнить Set-ExecutionPolicy: {e}"
+
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "")[-300:]
+        return False, f"Set-ExecutionPolicy завершился с кодом {proc.returncode}: {tail}"
+
+    # Re-read policy
+    after = get_powershell_policy()
+    current_user_policy = ""
+    try:
+        current_user_policy = str(after.get("policies", {}).get("CurrentUser", ""))
+    except Exception:
+        current_user_policy = ""
+
+    if current_user_policy not in ("RemoteSigned", "Unrestricted", "Bypass"):
+        return False, (
+            f"Политика CurrentUser = {current_user_policy or 'неизвестно'}; "
+            "ожидалось RemoteSigned/Unrestricted/Bypass"
+        )
+
+    # Separate probe: activate the venv and print sys.prefix
+    try:
+        activate_path = str(Path(venv_path) / "Scripts" / "Activate.ps1")
+        safe_activate = activate_path.replace("'", "''")
+        probe_cmd = f"& '{safe_activate}'; python -c \"import sys;print(sys.prefix)\""
+        probe = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", probe_cmd],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if probe.returncode != 0:
+            tail = (probe.stderr or probe.stdout or "")[-300:]
+            return False, f"Активация venv не удалась: {tail}"
+        out = (probe.stdout or "").strip()
+        expected = str(Path(venv_path).resolve())
+        if expected.lower() not in out.lower() and ".venv" not in out.lower():
+            return False, (
+                f"sys.prefix не указывает внутрь .venv проекта: {out!r}"
+            )
+        return True, (
+            f"Готово. Политика CurrentUser была '{_before_str}', "
+            f"стала '{current_user_policy}'. "
+            f"Активация: .\\.venv\\Scripts\\Activate.ps1; sys.prefix={out}"
+        )
+    except Exception as e:
+        return False, f"Проверка активации venv не удалась: {e}"
 
 
 def create_venv(project_dir: str) -> bool:

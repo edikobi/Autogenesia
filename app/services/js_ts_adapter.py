@@ -690,18 +690,21 @@ class JsTsAdapter(LanguageAdapter):
                                 'success': False,
                                 'stderr': 'Compilation timed out',
                                 'exit_code': -1,
+                                'error_kind': 'environment',
                             }
                         except Exception as e:
                             return {
                                 'success': False,
                                 'stderr': str(e),
                                 'exit_code': -1,
+                                'error_kind': 'environment',
                             }
                     else:
                         return {
                             'success': False,
                             'stderr': 'TypeScript compiler (tsc) not available. Install TypeScript: npm install -D typescript',
                             'exit_code': -1,
+                            'error_kind': 'environment',
                         }
 
                 # Use Node.js for basic syntax check (JavaScript only)
@@ -744,6 +747,7 @@ class JsTsAdapter(LanguageAdapter):
                     'success': False,
                     'stderr': 'No JavaScript/TypeScript compiler available',
                     'exit_code': -1,
+                    'error_kind': 'environment',
                 }
 
             except subprocess.TimeoutExpired:
@@ -751,12 +755,14 @@ class JsTsAdapter(LanguageAdapter):
                     'success': False,
                     'stderr': 'Compilation timed out',
                     'exit_code': -1,
+                    'error_kind': 'environment',
                 }
             except Exception as e:
                 return {
                     'success': False,
                     'stderr': str(e),
                     'exit_code': -1,
+                    'error_kind': 'environment',
                 }
             finally:
                 if temp_dir and Path(temp_dir).exists():
@@ -786,6 +792,7 @@ class JsTsAdapter(LanguageAdapter):
 
                 effective_root = project_root or self.project_root
                 temp_dir = None
+                _orig_tsc_path = self._tsc_path
 
                 try:
                     temp_dir = tempfile.mkdtemp(prefix='js_ts_check_deps_')
@@ -926,24 +933,27 @@ class JsTsAdapter(LanguageAdapter):
                         if package_lock_path.exists():
                             shutil.copy(str(package_lock_path), str(Path(temp_dir) / 'package-lock.json'))
 
-                        # [TSX FIX] Symlink node_modules to reuse existing dependencies
+                        # Link node_modules via junction (Windows) / symlink (POSIX)
                         node_modules_src = Path(effective_root) / 'node_modules'
                         node_modules_dst = Path(temp_dir) / 'node_modules'
-                        if node_modules_src.exists() and not node_modules_dst.exists():
+                        _nm_linked = False
+                        if node_modules_dst.exists():
+                            _nm_linked = True
+                        elif node_modules_src.exists():
                             try:
-                                if sys.platform == 'win32':
-                                    import ctypes
-                                    ctypes.windll.kernel32.CreateSymbolicLinkW(
-                                        str(node_modules_dst), str(node_modules_src), 1
-                                    )
-                                else:
-                                    os.symlink(node_modules_src, node_modules_dst)
-                                logger.debug(f"Symlinked node_modules from {node_modules_src} to {node_modules_dst}")
+                                _nm_linked = self._link_node_modules(
+                                    temp_dir, Path(effective_root)
+                                )
                             except Exception as e:
-                                logger.debug(f"Could not symlink node_modules: {e}")
+                                logger.debug(f"Could not link node_modules: {e}")
+                                _nm_linked = False
 
-                        npm_available = shutil.which('npm') is not None                        
-                        if package_json_copied and npm_available:
+                        npm_available = shutil.which('npm') is not None
+                        _typescript_present = (
+                            Path(temp_dir) / 'node_modules' / 'typescript'
+                        ).is_dir()
+                        _need_npm_install = (not _nm_linked) or (not _typescript_present)
+                        if package_json_copied and npm_available and _need_npm_install:
                             try:
                                 npm_cmd = [resolve_executable('npm'), 'ci', '--ignore-scripts', '--no-audit', '--no-fund'] \
                                     if (Path(temp_dir) / 'package-lock.json').exists() \
@@ -961,36 +971,20 @@ class JsTsAdapter(LanguageAdapter):
                             except Exception as e:
                                 logger.warning(f"Error running npm install: {e}")
 
-                        # After npm install (regardless of outcome), check for local tsc
+                        # Local tsc discovery for THIS RUN ONLY: never leave
+                        # self._tsc_path pointing inside temp_dir.
                         if package_json_copied:
-
-                            local_tsc = Path(temp_dir) / 'node_modules' / '.bin' / 'tsc'
-                            local_tsc_cmd = Path(temp_dir) / 'node_modules' / '.bin' / 'tsc.cmd'
-                            if sys.platform == 'win32':
-                                # Windows: check .cmd first to avoid WinError 193
-                                try:
-                                    if local_tsc_cmd.exists():
-                                        self._tsc_available = True
-                                        self._tsc_path = str(local_tsc_cmd)
-                                        logger.debug(f"Found local tsc.cmd in temp directory: {self._tsc_path}")
-                                    elif local_tsc.exists():
-                                        self._tsc_available = True
-                                        self._tsc_path = str(local_tsc)
-                                        logger.debug(f"Found local tsc in temp directory: {self._tsc_path}")
-                                except PermissionError:
-                                    pass
-                            else:
-                                try:
-                                    if local_tsc.exists():
-                                        self._tsc_available = True
-                                        self._tsc_path = str(local_tsc)
-                                        logger.debug(f"Found local tsc in temp directory: {self._tsc_path}")
-                                    elif local_tsc_cmd.exists():
-                                        self._tsc_available = True
-                                        self._tsc_path = str(local_tsc_cmd)
-                                        logger.debug(f"Found local tsc.cmd in temp directory: {self._tsc_path}")
-                                except PermissionError:
-                                    pass
+                            try:
+                                if (
+                                    Path(temp_dir) / 'node_modules' / 'typescript' / 'lib' / 'tsc.js'
+                                ).is_file():
+                                    self._tsc_available = True
+                                    logger.debug(
+                                        "Found local TypeScript in temp directory "
+                                        "(will launch via node tsc.js)"
+                                    )
+                            except Exception:
+                                pass
 
                     # ================================================================
                     # STEP 1.5: Include VFS-staged JS/TS files that don't exist on disk
@@ -1080,36 +1074,63 @@ class JsTsAdapter(LanguageAdapter):
                     all_staged_js_ts = ts_staged_files + js_staged_files
                     
                     if all_js_ts_files:
-                        tsc_bin = self._tsc_path or (resolve_executable('tsc') if self._tsc_available else None)
-                        npx_bin = resolve_executable('npx') if shutil.which('npx') else None
-                        
-                        if tsc_bin or npx_bin:
-                            cmd = []
-                            if tsc_bin:
-                                cmd.append(tsc_bin)
-                            else:
-                                cmd.extend([npx_bin, 'tsc'])
-                                
+                        base = self._resolve_tsc_invocation(temp_dir)
+                        cmd: List[str] = []
+                        launch_ok = bool(base)
+                        if launch_ok:
+                            cmd = list(base)
+
+                        if launch_ok:
                             cmd.extend(['--noEmit', '--skipLibCheck'])
-                            
+
                             tsconfig_exists = (Path(temp_dir) / 'tsconfig.json').exists()
                             jsconfig_exists = (Path(temp_dir) / 'jsconfig.json').exists()
-                            
-                            # [TSX FIX] Запускаем tsc строго через -p tsconfig.json.
-                            # Файлы НЕ передаются аргументами, чтобы tsc использовал секцию include
-                            # из tsconfig.json. Это заставляет его построить полный граф проекта
-                            # и корректно разрешить все path aliases (например, @/components).
+
                             if tsconfig_exists:
                                 cmd.extend(['-p', 'tsconfig.json'])
                             elif jsconfig_exists:
                                 cmd.extend(['-p', 'jsconfig.json'])
                             else:
-                                # Фолбэк, если конфигов вообще нет
-                                if any(f.endswith(('.tsx', '.jsx')) for f in all_js_ts_files):
-                                    cmd.extend(['--jsx', 'react'])
-                                cmd.append('--allowJs')
-                                # Только в фолбэке (без конфига) передаем файлы явно
-                                cmd.extend(all_js_ts_files)                                                        
+                                # Generate tsconfig.json so argv length is
+                                # independent of project size.
+                                try:
+                                    _has_react = any(
+                                        f.endswith(('.tsx', '.jsx')) for f in all_js_ts_files
+                                    )
+                                    _co = {
+                                        'noEmit': True,
+                                        'skipLibCheck': True,
+                                        'allowJs': True,
+                                        'esModuleInterop': True,
+                                    }
+                                    if _has_react:
+                                        _co['jsx'] = 'react-jsx'
+                                    _include: List[str] = []
+                                    for _f in all_js_ts_files:
+                                        try:
+                                            _rel = Path(_f).relative_to(temp_dir)
+                                            _include.append(str(_rel).replace('\\', '/'))
+                                        except Exception:
+                                            _include.append(Path(_f).name)
+                                    _tsconfig = {
+                                        'compilerOptions': _co,
+                                        'include': _include or ['./'],
+                                    }
+                                    (Path(temp_dir) / 'tsconfig.json').write_text(
+                                        json.dumps(_tsconfig, indent=2), encoding='utf-8'
+                                    )
+                                    cmd.extend(['-p', 'tsconfig.json'])
+                                except Exception as _cfg_err:
+                                    logger.debug(
+                                        f"tsconfig fallback generation failed: {_cfg_err}"
+                                    )
+                                    if any(
+                                        f.endswith(('.tsx', '.jsx')) for f in all_js_ts_files
+                                    ):
+                                        cmd.extend(['--jsx', 'react'])
+                                    cmd.append('--allowJs')
+                                    cmd.extend(all_js_ts_files)
+
                             try:
                                 result = subprocess.run(
                                     cmd,
@@ -1120,17 +1141,31 @@ class JsTsAdapter(LanguageAdapter):
                                     timeout=60,
                                     cwd=temp_dir,
                                 )
-                                # tsc outputs compilation errors to stdout
-                                combined_stderr = (result.stderr + "\n" + result.stdout).strip() if result.returncode != 0 else ''
-                                
+                                combined_stderr = (
+                                    (result.stderr + "\n" + result.stdout).strip()
+                                    if result.returncode != 0 else ''
+                                )
+                                _has_ts_diag = bool(
+                                    re.search(r'error\s+TS\d+', combined_stderr, re.I)
+                                )
+                                _file_kind = None
+                                if _has_ts_diag:
+                                    _file_kind = (
+                                        'environment'
+                                        if self._is_config_only_ts_failure(combined_stderr)
+                                        else 'type_error'
+                                    )
                                 for code, file_path in all_staged_js_ts:
-                                    individual_results.append({
+                                    _entry = {
                                         'file_path': file_path,
                                         'success': result.returncode == 0,
                                         'stderr': combined_stderr,
                                         'stdout': result.stdout,
                                         'exit_code': result.returncode,
-                                    })
+                                    }
+                                    if _file_kind:
+                                        _entry['error_kind'] = _file_kind
+                                    individual_results.append(_entry)
                             except subprocess.TimeoutExpired:
                                 for code, file_path in all_staged_js_ts:
                                     individual_results.append({
@@ -1139,6 +1174,7 @@ class JsTsAdapter(LanguageAdapter):
                                         'stderr': 'tsc compilation timed out',
                                         'stdout': '',
                                         'exit_code': -1,
+                                        'error_kind': 'environment',
                                     })
                             except Exception as e:
                                 for code, file_path in all_staged_js_ts:
@@ -1148,62 +1184,142 @@ class JsTsAdapter(LanguageAdapter):
                                         'stderr': f'tsc compilation failed: {e}',
                                         'stdout': '',
                                         'exit_code': -1,
+                                        'error_kind': 'environment',
                                     })
                         else:
-                            # Fallback if tsc/npx is not available: use node --check for pure JS
-                            # TS/TSX/JSX cannot be checked without tsc
+                            # No valid launcher — environment failure, no process spawned.
+                            _env_msg = (
+                                'TypeScript compiler not found. '
+                                'Please install Node.js and TypeScript '
+                                '(npm install -D typescript).'
+                            )
+                            _node_bin = (
+                                resolve_executable('node')
+                                if shutil.which('node') else None
+                            )
                             for code, file_path in all_staged_js_ts:
-                                if file_path.endswith('.js'):
-                                    target_file = next((f for f in all_js_files_in_temp if file_path in f or f.endswith(Path(file_path).name)), None)
-                                    if target_file:
-                                        try:
-                                            res = subprocess.run(
-                                                [resolve_executable('node'), '--check', target_file],
-                                                capture_output=True, text=True, encoding='utf-8',
-                                                errors='replace', timeout=30, cwd=temp_dir,
-                                            )
-                                            individual_results.append({
-                                                'file_path': file_path,
-                                                'success': res.returncode == 0,
-                                                'stderr': res.stderr if res.returncode != 0 else '',
-                                                'stdout': res.stdout,
-                                                'exit_code': res.returncode,
-                                            })
-                                        except Exception as e:
-                                            individual_results.append({
-                                                'file_path': file_path, 'success': False,
-                                                'stderr': f'node --check failed: {e}', 'stdout': '', 'exit_code': -1,
-                                            })
-                                else:
+                                if not file_path.endswith('.js'):
                                     individual_results.append({
-                                        'file_path': file_path, 'success': False,
-                                        'stderr': 'TypeScript compiler (tsc) not available. Install TypeScript: npm install -D typescript',
-                                        'stdout': '', 'exit_code': -1,
+                                        'file_path': file_path,
+                                        'success': False,
+                                        'stderr': _env_msg,
+                                        'stdout': '',
+                                        'exit_code': -1,
+                                        'error_kind': 'environment',
+                                    })
+                                    continue
+                                target_file = None
+                                try:
+                                    _fp_basename = Path(file_path).name
+                                    for _cand in all_js_files_in_temp:
+                                        try:
+                                            if file_path in _cand or (
+                                                _fp_basename and _cand.endswith(_fp_basename)
+                                            ):
+                                                target_file = _cand
+                                                break
+                                        except Exception:
+                                            continue
+                                except Exception:
+                                    target_file = None
+                                if (not target_file) or (not _node_bin):
+                                    individual_results.append({
+                                        'file_path': file_path,
+                                        'success': False,
+                                        'stderr': _env_msg,
+                                        'stdout': '',
+                                        'exit_code': -1,
+                                        'error_kind': 'environment',
+                                    })
+                                    continue
+                                try:
+                                    _nr = subprocess.run(
+                                        [_node_bin, '--check', target_file],
+                                        capture_output=True,
+                                        text=True,
+                                        encoding='utf-8',
+                                        errors='replace',
+                                        timeout=30,
+                                        cwd=temp_dir,
+                                    )
+                                    _nr_stderr = _nr.stderr or ''
+                                    _nr_stdout = _nr.stdout or ''
+                                    if _nr.returncode == 0:
+                                        individual_results.append({
+                                            'file_path': file_path,
+                                            'success': True,
+                                            'stderr': '',
+                                            'stdout': _nr_stdout,
+                                            'exit_code': _nr.returncode,
+                                        })
+                                    else:
+                                        individual_results.append({
+                                            'file_path': file_path,
+                                            'success': False,
+                                            'stderr': _nr_stderr,
+                                            'stdout': _nr_stdout,
+                                            'exit_code': _nr.returncode,
+                                            'error_kind': 'type_error',
+                                        })
+                                except subprocess.TimeoutExpired:
+                                    individual_results.append({
+                                        'file_path': file_path,
+                                        'success': False,
+                                        'stderr': (
+                                            f'node --check timed out for {file_path}'
+                                        ),
+                                        'stdout': '',
+                                        'exit_code': -1,
+                                        'error_kind': 'environment',
+                                    })
+                                except Exception as _node_err:
+                                    individual_results.append({
+                                        'file_path': file_path,
+                                        'success': False,
+                                        'stderr': (
+                                            f'node --check failed for {file_path}: '
+                                            f'{_node_err}'
+                                        ),
+                                        'stdout': '',
+                                        'exit_code': -1,
+                                        'error_kind': 'environment',
                                     })
 
-                    overall_success = all(r['success'] for r in individual_results) if individual_results else True
-                    return {
+                    overall_success = all(
+                        r['success'] for r in individual_results
+                    ) if individual_results else True
+                    _any_env = any(
+                        r.get('error_kind') == 'environment'
+                        for r in individual_results
+                    )
+                    _top = {
                         'success': overall_success,
                         'results': individual_results,
                         'stderr': '',
                         'stdout': '',
                         'exit_code': 0 if overall_success else 1,
                     }
+                    if _any_env:
+                        _top['error_kind'] = 'environment'
+                    return _top
 
                 except subprocess.TimeoutExpired:
                     return {
                         'success': False,
-                        'results': [{'file_path': fp, 'success': False, 'stderr': 'Compilation timed out', 'exit_code': -1} for _, fp in files],
+                        'results': [{'file_path': fp, 'success': False, 'stderr': 'Compilation timed out', 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
                         'stderr': 'Compilation timed out', 'stdout': '', 'exit_code': -1,
+                        'error_kind': 'environment',
                     }
                 except Exception as e:
                     logger.error(f"JS/TS compilation error: {e}", exc_info=True)
                     return {
                         'success': False,
-                        'results': [{'file_path': fp, 'success': False, 'stderr': str(e), 'exit_code': -1} for _, fp in files],
+                        'results': [{'file_path': fp, 'success': False, 'stderr': str(e), 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
                         'stderr': str(e), 'stdout': '', 'exit_code': -1,
+                        'error_kind': 'environment',
                     }
                 finally:
+                    self._tsc_path = _orig_tsc_path
                     if temp_dir and Path(temp_dir).exists():
                         shutil.rmtree(temp_dir, ignore_errors=True)
                         
@@ -1233,44 +1349,199 @@ class JsTsAdapter(LanguageAdapter):
             logger.warning(f"Failed to link node_modules: {e}")
             return False
 
+    def _resolve_tsc_invocation(self, temp_dir: str) -> Optional[List[str]]:
+        """Resolve a node-based argv for launching tsc (never a .cmd/shim).
+
+        Candidates for ``tsc.js`` are checked in order:
+        ``<temp_dir>/node_modules/typescript/lib/tsc.js``, the project root
+        equivalent, a sibling derived from ``self._tsc_path`` when inside a
+        ``node_modules`` tree, a global ``../node_modules/typescript/lib/tsc.js``
+        adjacent to ``shutil.which('node')``, then ``%APPDATA%/npm/...``.
+        Additional path-only candidates are then derived from ``self._tsc_path``
+        without ever executing it: a ``.cmd``/shim located in an npm global
+        prefix yields ``<parent>/node_modules/typescript/lib/tsc.js`` and a
+        launcher located inside ``node_modules/.bin`` yields
+        ``<parent>/../typescript/lib/tsc.js``.
+        Returns ``[node_exe, tsc_js]`` for the first valid candidate, else
+        ``None``. Never mutates ``self._tsc_path`` and never raises.
+        """
+        try:
+            node_exe = shutil.which('node')
+            if not node_exe:
+                return None
+            try:
+                if not Path(node_exe).is_file():
+                    return None
+            except Exception:
+                return None
+
+            candidates: List[Path] = []
+            try:
+                candidates.append(
+                    Path(temp_dir) / 'node_modules' / 'typescript' / 'lib' / 'tsc.js'
+                )
+            except Exception:
+                pass
+            try:
+                if self.project_root:
+                    candidates.append(
+                        Path(self.project_root) / 'node_modules' / 'typescript' / 'lib' / 'tsc.js'
+                    )
+            except Exception:
+                pass
+            try:
+                if self._tsc_path:
+                    tsc_p = Path(self._tsc_path)
+                    parts = tsc_p.parts
+                    if 'node_modules' in parts:
+                        nm_idx = parts.index('node_modules')
+                        nm_root = Path(*parts[: nm_idx + 1])
+                        candidates.append(nm_root / 'typescript' / 'lib' / 'tsc.js')
+            except Exception:
+                pass
+            try:
+                candidates.append(
+                    Path(node_exe).parent / '..' / 'node_modules' / 'typescript' / 'lib' / 'tsc.js'
+                )
+            except Exception:
+                pass
+            try:
+                appdata = os.environ.get('APPDATA')
+                if appdata:
+                    candidates.append(
+                        Path(appdata) / 'npm' / 'node_modules' / 'typescript' / 'lib' / 'tsc.js'
+                    )
+            except Exception:
+                pass
+
+            # Additional path-only candidates derived from self._tsc_path.
+            # Appended AFTER the existing sources so global TypeScript stays
+            # reachable through node even when %APPDATA% is unset or node is
+            # installed elsewhere. All derivation is path-only and never
+            # invokes the launcher.
+            try:
+                if self._tsc_path:
+                    tsc_p = Path(self._tsc_path)
+                    parts = tsc_p.parts
+                    # A .cmd / shim located in an npm global prefix.
+                    try:
+                        if parts and parts[-1].lower().endswith(('.cmd', '.bat', '.exe')):
+                            candidates.append(
+                                tsc_p.parent / 'node_modules' / 'typescript' / 'lib' / 'tsc.js'
+                            )
+                    except Exception:
+                        pass
+                    # A launcher located inside node_modules/.bin.
+                    try:
+                        bin_parent = tsc_p.parent
+                        if bin_parent.name == '.bin':
+                            candidates.append(
+                                bin_parent / '..' / 'typescript' / 'lib' / 'tsc.js'
+                            )
+                        elif len(parts) >= 2 and parts[-2] == '.bin':
+                            candidates.append(
+                                bin_parent / '..' / 'typescript' / 'lib' / 'tsc.js'
+                            )
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            for cand in candidates:
+                try:
+                    if cand.is_file():
+                        return [node_exe, str(cand)]
+                except Exception:
+                    continue
+            return None
+        except Exception as exc:
+            logger.debug(f"_resolve_tsc_invocation error: {exc}")
+            return None
+
+    @staticmethod
+    def _is_config_only_ts_failure(text: str) -> bool:
+        """Return True when every TS diagnostic is a config/tooling option error.
+
+        TypeScript 7 reports removed/invalid compiler options as
+        ``error TS5108`` / ``error TS5102`` or ``Option ... has been removed``.
+        These are tooling configuration failures rather than source type
+        errors. Returns False when a real source diagnostic is present or when
+        no TS diagnostic exists.
+
+        Args:
+            text: Combined compiler output (stderr + stdout).
+
+        Returns:
+            ``True`` only when all present TS diagnostics are config/tooling.
+        """
+        try:
+            if not isinstance(text, str) or not text:
+                return False
+            lines = [
+                line for line in text.splitlines()
+                if re.search(r'error\s+TS\d+', line, re.I)
+            ]
+            if not lines:
+                return False
+            for line in lines:
+                lowered = line.lower()
+                is_cfg = (
+                    'ts5108' in lowered
+                    or 'ts5102' in lowered
+                    or bool(re.search(
+                        r"option\s+'[^']+'\s+has\s+been\s+(?:removed|deprecated)",
+                        lowered,
+                    ))
+                    or 'unknown compiler option' in lowered
+                    or bool(re.search(r'tsconfig(?:\.\w+)?\.json\s*\(', lowered))
+                )
+                if not is_cfg:
+                    return False
+            return True
+        except Exception:
+            return False
+
     def _compile_react_files(self, files: List[Tuple[str, str]], project_root: Optional[Path] = None) -> Dict:
         """
         Специальная проверка для .tsx и .jsx файлов.
-        Запускает tsc --noEmit с корректным окружением (node_modules).
+        Запускает tsc --noEmit через реальный node с линкованным node_modules.
         """
         effective_root = project_root or self.project_root
         temp_dir = None
-        
+
         # Если в проекте нет node_modules, tsc выдаст TS2307 на все пакеты.
-        # Возвращаем явную ошибку окружения, чтобы не валидировать ложные ошибки типов.
         node_modules_src = Path(effective_root) / 'node_modules' if effective_root else None
         if not node_modules_src or not node_modules_src.exists():
             logger.warning("RUNTIME/TSX: node_modules not found in project root. Skipping React type check.")
+            _env_msg = 'node_modules not found. Run npm install first.'
             return {
                 'success': False,
-                'results': [{'file_path': fp, 'success': False, 'stderr': 'node_modules not found. Run npm install first.', 'exit_code': -1} for _, fp in files],
+                'results': [{'file_path': fp, 'success': False, 'stderr': _env_msg, 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
                 'stderr': 'node_modules not found in project root.',
                 'stdout': '',
-                'exit_code': -1
+                'exit_code': -1,
+                'error_kind': 'environment',
             }
-        
+
         try:
             temp_dir = tempfile.mkdtemp(prefix='react_check_')
-            
-            # 1. Линкуем node_modules
+
+            # 1. Линкуем node_modules (junction на Windows, symlink на POSIX)
             if not self._link_node_modules(temp_dir, effective_root):
+                _env_msg = 'Failed to link node_modules'
                 return {
                     'success': False,
-                    'results': [{'file_path': fp, 'success': False, 'stderr': 'Failed to link node_modules', 'exit_code': -1} for _, fp in files],
-                    'stderr': 'Failed to link node_modules',
+                    'results': [{'file_path': fp, 'success': False, 'stderr': _env_msg, 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
+                    'stderr': _env_msg,
                     'stdout': '',
-                    'exit_code': -1
+                    'exit_code': -1,
+                    'error_kind': 'environment',
                 }
-            
-            # 2. Копируем все JS/TS/React файлы проекта во временную папку
+
+            # 2. Копируем все JS/TS/React файлы проекта + staged-only files
             staged_files_map = {fp.replace('\\', '/'): code for code, fp in files}
-            staged_rel_paths = [fp.replace('\\', '/') for _, fp in files]
-            
+            written_rel_paths: List[str] = []
+
             if effective_root and Path(effective_root).exists():
                 for source_file in Path(effective_root).rglob('*'):
                     if source_file.suffix not in ('.js', '.jsx', '.ts', '.tsx'):
@@ -1281,76 +1552,119 @@ class JsTsAdapter(LanguageAdapter):
                         parts = rel_path.parts
                         if any(p.startswith('.') or p in ('node_modules', 'dist', 'build', 'coverage') for p in parts):
                             continue
-                        
-                        # Безопасное извлечение контента
+
                         if rel_path_str in staged_files_map:
                             content = staged_files_map[rel_path_str]
                         else:
                             content = self._read_file_content(source_file, rel_path_str)
-                            
+
                         if content is None:
                             continue
-                        
+
                         temp_file = Path(temp_dir) / rel_path
                         temp_file.parent.mkdir(parents=True, exist_ok=True)
                         temp_file.write_text(content, encoding='utf-8')
+                        written_rel_paths.append(rel_path_str)
                     except Exception:
                         continue
-                        
+
+            # 2b. Write staged files that don't exist on disk yet
+            fp_to_rel: Dict[str, str] = {}
+            for code, fp in files:
+                rel = None
+                if effective_root:
+                    try:
+                        rel = Path(fp).resolve().relative_to(Path(effective_root).resolve())
+                    except Exception:
+                        rel = None
+                if rel is None:
+                    rel = self._normalize_path_for_temp(code, fp, effective_root, [f for _, f in files])
+                rel_str = str(rel).replace('\\', '/')
+                fp_to_rel[fp] = rel_str
+                target = Path(temp_dir) / rel
+                if not target.exists():
+                    try:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(code, encoding='utf-8')
+                        written_rel_paths.append(rel_str)
+                    except Exception:
+                        continue
+
             # 3. Генерируем идеальный tsconfig.json, читая его из VFS
             tsconfig_data = {}
             if self.vfs:
                 content = self.vfs.read_file('tsconfig.json')
                 if content:
-                    try: 
+                    try:
                         tsconfig_data = json.loads(content)
-                    except: 
-                        pass
-            if not tsconfig_data and (Path(effective_root) / 'tsconfig.json').exists():
-                try: 
+                    except Exception:
+                        tsconfig_data = {}
+            if not tsconfig_data and effective_root and (Path(effective_root) / 'tsconfig.json').exists():
+                try:
                     tsconfig_data = json.loads((Path(effective_root) / 'tsconfig.json').read_text(encoding='utf-8'))
-                except: 
-                    pass
-                    
+                except Exception:
+                    tsconfig_data = {}
+
             compiler_options = tsconfig_data.get('compilerOptions', {})
             compiler_options['noEmit'] = True
             compiler_options['skipLibCheck'] = True
             compiler_options['esModuleInterop'] = True
-            compiler_options['moduleResolution'] = 'node'
             compiler_options['pretty'] = False
-            
-            # Безопасно мапим baseUrl на временную директорию
-            original_base_url = compiler_options.get('baseUrl', '.')
-            compiler_options['baseUrl'] = str(Path(temp_dir) / original_base_url)
-            
+
+            # TS7-compatible: keep a project-supplied moduleResolution only
+            # when it is not a legacy alias (node/node10/classic) removed in
+            # TypeScript 7.
+            _legacy_mr = {'node', 'node10', 'classic'}
+            if 'moduleResolution' in compiler_options:
+                try:
+                    _mr_val = str(
+                        compiler_options.get('moduleResolution', '')
+                    ).strip().lower()
+                except Exception:
+                    _mr_val = ''
+                if _mr_val in _legacy_mr:
+                    compiler_options.pop('moduleResolution', None)
+
+            # TS7 removed baseUrl — never emit it from the generated config.
+            compiler_options.pop('baseUrl', None)
+
             if 'jsx' not in compiler_options:
                 compiler_options['jsx'] = 'react-jsx'
-                
+
             tsconfig_data['compilerOptions'] = compiler_options
-            tsconfig_data['include'] = staged_rel_paths  # Проверяем только измененные файлы
-            
-            (Path(temp_dir) / 'tsconfig.json').write_text(json.dumps(tsconfig_data, indent=2), encoding='utf-8')
-            
-            # 4. Запускаем tsc
-            cmd = []
-            # ИСПРАВЛЕНИЕ: На Windows subprocess падает с WinError 2, если передать просто 'tsc' или 'npx'. 
-            # Нужно явно получать полный путь к .cmd файлу через shutil.which.
-            tsc_cmd = self._tsc_path or shutil.which('tsc')
-            npx_cmd = shutil.which('npx')
-            
-            if tsc_cmd:
-                cmd.append(tsc_cmd)
-            elif npx_cmd:
-                cmd.extend([npx_cmd, 'tsc'])
+
+            # include — пути, реально записанные в temp_dir (относительные)
+            _include: List[str] = []
+            for rel_str in written_rel_paths:
+                try:
+                    _include.append(str(Path(rel_str)).replace('\\', '/'))
+                except Exception:
+                    continue
+            tsconfig_data['include'] = _include or ['./']
+
+            (Path(temp_dir) / 'tsconfig.json').write_text(
+                json.dumps(tsconfig_data, indent=2), encoding='utf-8'
+            )
+
+            # 4. Запускаем tsc через реальный node
+            base = self._resolve_tsc_invocation(temp_dir)
+            cmd: List[str] = []
+            if base:
+                cmd = list(base)
             else:
+                _env_msg = (
+                    'TypeScript compiler not found. '
+                    'Please install Node.js and TypeScript (npm install -D typescript).'
+                )
                 return {
                     'success': False,
-                    'results': [{'file_path': fp, 'success': False, 'stderr': 'tsc not available', 'exit_code': -1} for _, fp in files],
-                    'stderr': 'tsc not available',
+                    'results': [{'file_path': fp, 'success': False, 'stderr': _env_msg, 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
+                    'stderr': _env_msg,
                     'stdout': '',
-                    'exit_code': -1
+                    'exit_code': -1,
+                    'error_kind': 'environment',
                 }
-                                
+
             cmd.extend(['-p', 'tsconfig.json'])
             result = subprocess.run(
                 cmd,
@@ -1359,53 +1673,157 @@ class JsTsAdapter(LanguageAdapter):
                 cwd=temp_dir,
                 timeout=60,
                 encoding='utf-8',
-                errors='replace'
+                errors='replace',
             )
-            
-            # 5. Парсим ошибки, оставляя только те, что касаются проверяемых файлов
+
+            # 5. Парсим ошибки, нормализуя путь
             individual_results = []
             output = result.stdout + "\n" + result.stderr
-            
+            _has_ts_diag = bool(re.search(r'error\s+TS\d+', output, re.I))
+            _config_only = (
+                self._is_config_only_ts_failure(output) if _has_ts_diag else False
+            )
+            _file_kind = None
+            if _has_ts_diag:
+                _file_kind = 'environment' if _config_only else 'type_error'
+
             for code, fp in files:
-                fp_norm = fp.replace('\\', '/')
-                # tsc выводит ошибки в формате: src/path/file.tsx(line,col): error TS...
-                file_errors = [line for line in output.splitlines() if line.startswith(fp_norm)]
-                
+                # Derive the comparison key from the relative path actually
+                # written into temp_dir (absolute fp would never match tsc's
+                # relative diagnostic paths).
+                fp_norm = None
+                try:
+                    _rel_key = fp_to_rel.get(fp)
+                    if _rel_key:
+                        fp_norm = str(_rel_key).replace('\\', '/').lstrip('./')
+                except Exception:
+                    fp_norm = None
+                if not fp_norm:
+                    fp_norm = str(fp).replace('\\', '/').lstrip('./')
+                _fp_basename = Path(fp_norm).name
+                file_errors = []
+                for line in output.splitlines():
+                    line_norm = line.replace('\\', '/').lstrip('./')
+                    if line_norm.startswith(fp_norm) or line_norm.startswith('.' + fp_norm):
+                        file_errors.append(line)
+                    elif _fp_basename and line_norm.startswith(_fp_basename + '('):
+                        file_errors.append(line)
+
                 if not file_errors:
                     individual_results.append({
                         'file_path': fp,
                         'success': True,
                         'stderr': '',
                         'stdout': '',
-                        'exit_code': 0
+                        'exit_code': 0,
                     })
                 else:
-                    individual_results.append({
+                    _entry = {
                         'file_path': fp,
                         'success': False,
                         'stderr': '\n'.join(file_errors),
                         'stdout': '',
-                        'exit_code': 1
-                    })
-                    
+                        'exit_code': 1,
+                    }
+                    if _file_kind:
+                        _entry['error_kind'] = _file_kind
+                    individual_results.append(_entry)
+
+            # [TSX FIX] Unattributed compiler failure: tsc exited non-zero but
+            # no diagnostic line was attributable to any staged source file
+            # (e.g. TS5108/TS5102 tooling or tsconfig option diagnostics).
+            # Surface it explicitly as an environment failure instead of a
+            # silent success. Purely local: only replaces individual_results.
+            try:
+                _tsc_exit_code = getattr(result, 'returncode', 0)
+                if _tsc_exit_code not in (0, None) and files:
+                    _all_entries_ok = bool(individual_results) and all(
+                        isinstance(_r, dict) and _r.get('success') is True
+                        for _r in individual_results
+                    )
+                    if _all_entries_ok:
+                        _unattributed_text = ''
+                        try:
+                            _unattributed_text = (
+                                output if isinstance(output, str) else ''
+                            )
+                        except Exception:
+                            _unattributed_text = ''
+                        if not _unattributed_text.strip():
+                            try:
+                                _out_chunks: List[str] = []
+                                for _chunk in (
+                                    getattr(result, 'stderr', ''),
+                                    getattr(result, 'stdout', ''),
+                                ):
+                                    if isinstance(_chunk, str):
+                                        _out_chunks.append(_chunk)
+                                    elif _chunk is not None:
+                                        _out_chunks.append(str(_chunk))
+                                _unattributed_text = "\n".join(_out_chunks)
+                            except Exception:
+                                _unattributed_text = ''
+                        _unattributed_text = _unattributed_text.strip()
+                        if not _unattributed_text:
+                            _unattributed_text = (
+                                'TypeScript check could not be attributed to '
+                                'any staged source file (tooling/environment '
+                                'issue, not a code error).'
+                            )
+                        _bounded_stderr = _unattributed_text[:500]
+                        _rebuilt_results: List[Dict] = []
+                        _seen_file_paths: set = set()
+                        for _code, _fp in files:
+                            try:
+                                _fp_key = str(_fp)
+                            except Exception:
+                                _fp_key = repr(_fp)
+                            if _fp_key in _seen_file_paths:
+                                continue
+                            _seen_file_paths.add(_fp_key)
+                            _rebuilt_results.append({
+                                'file_path': _fp,
+                                'success': False,
+                                'stderr': _bounded_stderr,
+                                'stdout': '',
+                                'exit_code': _tsc_exit_code,
+                                'error_kind': 'environment',
+                            })
+                        if _rebuilt_results:
+                            individual_results = _rebuilt_results
+                            logger.debug(
+                                "TSX: unattributed tsc failure (exit_code=%s) "
+                                "attributed to %d staged file(s) as environment",
+                                _tsc_exit_code,
+                                len(_rebuilt_results),
+                            )
+            except Exception as _attribution_err:
+                logger.debug(f"TSX env attribution skipped: {_attribution_err}")
             overall_success = all(r['success'] for r in individual_results)
-            return {
+            top: Dict = {
                 'success': overall_success,
                 'results': individual_results,
                 'stderr': output if not overall_success else '',
                 'stdout': '',
-                'exit_code': 0 if overall_success else 1
+                'exit_code': 0 if overall_success else 1,
             }
-            
+            if not overall_success:
+                if _config_only:
+                    top['error_kind'] = 'environment'
+                elif not _has_ts_diag:
+                    top['error_kind'] = 'environment'
+            return top
+
         except Exception as e:
             logger.error(f"React compilation error: {e}", exc_info=True)
             return {
                 'success': False,
-                'results': [{'file_path': fp, 'success': False, 'stderr': str(e), 'exit_code': -1} for _, fp in files],
+                'results': [{'file_path': fp, 'success': False, 'stderr': str(e), 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
                 'stderr': str(e),
                 'stdout': '',
-                'exit_code': -1
+                'exit_code': -1,
+                'error_kind': 'environment',
             }
         finally:
             if temp_dir and Path(temp_dir).exists():
-                shutil.rmtree(temp_dir, ignore_errors=True)                        
+                shutil.rmtree(temp_dir, ignore_errors=True)

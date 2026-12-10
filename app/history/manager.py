@@ -278,6 +278,19 @@ class HistoryManager:
             if fallback_history:
                 return fallback_history, None
             return [], None
+
+    def prepare_prompt_context(
+        self,
+        messages: List[Any],
+        active_model: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Convert Message objects or dicts into OpenAI SDK message dicts.
+
+        Delegates to the module-level ``prepare_prompt_context`` so both call
+        paths stay identical. See the module function for the full data
+        contract.
+        """
+        return prepare_prompt_context(messages, active_model)
    
    
     
@@ -692,3 +705,123 @@ class HistoryManager:
             content=content,
             tokens=0,  # Системное сообщение, не считаем токены
             metadata=metadata)
+
+
+
+def prepare_prompt_context(
+    messages: List[Any],
+    active_model: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Convert Message objects or dicts into canonical OpenAI SDK message dicts.
+
+    Data contract:
+    - Accepts ``Message`` objects (role/content/metadata) and plain dicts
+      (role/content/optional image_data_url).
+    - Resolves ``image_url`` from ``metadata["image_data_url"]`` (dict metadata)
+      or the top-level ``image_data_url`` key.
+    - If ``content`` is already a list of OpenAI content parts (list whose
+      items are dicts containing ``"type"``), it is preserved verbatim; when an
+      image URL is also present and the model supports vision, exactly one
+      ``{"type": "image_url", "image_url": {"url": data_url}}`` part is
+      appended only if the list has no ``image_url`` part yet.
+    - Non-part lists (list of strings, etc.) keep the existing
+      ``content_to_text`` flattening.
+    - With an image URL and vision support, emits
+      ``[{"type": "text", "text": text},
+      {"type": "image_url", "image_url": {"url": image_url}}]``.
+    - With an image URL and no vision support, emits the plain string with the
+      exact note ``"[изображение пропущено: модель не поддерживает vision]"``.
+    - Dict inputs start from a shallow copy and overwrite only ``content``;
+      the auxiliary ``image_data_url`` key is always removed.
+    - Object inputs emit at least ``{"role", "content"}``.
+    - Never mutates inputs; never raises (bad entries are skipped).
+    - ``active_model=None`` means no vision.
+
+    Args:
+        messages: History entries (Message objects or dicts).
+        active_model: Resolved active model used for vision capability lookup.
+
+    Returns:
+        List of OpenAI SDK message dicts.
+    """
+    try:
+        from config.provider_models import model_supports_vision
+    except Exception:
+        def model_supports_vision(_model):
+            return False
+
+    supports_vision = bool(model_supports_vision(active_model)) if active_model else False
+
+    def _is_parts_list(value: Any) -> bool:
+        if not isinstance(value, list) or not value:
+            return False
+        return all(isinstance(item, dict) and "type" in item for item in value)
+
+    out: List[Dict[str, Any]] = []
+    for msg in messages or []:
+        try:
+            if isinstance(msg, dict):
+                role = str(msg.get("role", "user"))
+                text = msg.get("content", "")
+                image_url = msg.get("image_data_url")
+                base: Optional[Dict[str, Any]] = dict(msg)
+            else:
+                role = str(getattr(msg, "role", "user"))
+                text = getattr(msg, "content", "")
+                meta = getattr(msg, "metadata", None) or {}
+                image_url = meta.get("image_data_url") if isinstance(meta, dict) else None
+                base = None
+
+            # Part-list preserving branch
+            if _is_parts_list(text):
+                parts = list(text)
+                if image_url and isinstance(image_url, str) and supports_vision:
+                    has_image_part = any(
+                        isinstance(p, dict) and p.get("type") == "image_url"
+                        for p in parts
+                    )
+                    if not has_image_part:
+                        parts.append({
+                            "type": "image_url",
+                            "image_url": {"url": image_url},
+                        })
+                if base is not None:
+                    base["content"] = parts
+                    base.pop("image_data_url", None)
+                    out.append(base)
+                else:
+                    out.append({"role": role, "content": parts})
+                continue
+
+            if isinstance(text, list):
+                try:
+                    from app.history.compressor import content_to_text
+                    text = content_to_text(text)
+                except Exception:
+                    text = " ".join(str(x) for x in text)
+            if text is None:
+                text = ""
+            text = str(text)
+
+            if image_url and isinstance(image_url, str):
+                if supports_vision:
+                    new_content: Any = [
+                        {"type": "text", "text": text},
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                    ]
+                else:
+                    note = "[изображение пропущено: модель не поддерживает vision]"
+                    new_content = (text + "\n" + note).strip()
+            else:
+                new_content = text
+
+            if base is not None:
+                base["content"] = new_content
+                base.pop("image_data_url", None)
+                out.append(base)
+            else:
+                out.append({"role": role, "content": new_content})
+        except Exception:
+            continue
+
+    return out

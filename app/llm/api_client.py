@@ -217,6 +217,10 @@ def _extract_5xx_diagnostics(error: "openai_sdk.APIStatusError") -> Dict[str, An
 
 # Providers that accept `reasoning_effort` as a direct kwarg at the provider level
 # (all models from these providers support it).
+# NOTE: APIProvider.CUSTOM is intentionally NOT listed here — reasoning_effort
+# support for custom providers is resolved exclusively via the
+# config.provider_models.get_provider_flags() overlay (boolean key
+# 'supports_reasoning_effort') inside _build_create_kwargs, not by this set.
 REASONING_EFFORT_SUPPORTED_PROVIDERS = {"deepseek", "openrouter", "routerai"}
 
 # Providers where `reasoning_effort` support depends on the specific model.
@@ -315,6 +319,7 @@ class APIProvider(Enum):
     OPENCODE_GO = "opencode_go"
     QWENCLOUD = "qwencloud"
     ROUTERAI = "routerai"
+    CUSTOM = "custom"
 
 
 @dataclass
@@ -485,7 +490,8 @@ class ModelRouter:
         try:
             provider = next(p for p in APIProvider if p.value.lower() == provider_name.lower())
         except StopIteration:
-            provider = APIProvider.OPENROUTER
+            # Unknown/custom provider names map to CUSTOM (not OPENROUTER).
+            provider = APIProvider.CUSTOM
 
         return {
             "provider": provider,
@@ -1268,7 +1274,7 @@ class LLMClient:
         
         # Логируем предупреждение если ответ обрезан по длине
         if finish_reason == "length":
-            content_preview = content[-100:] if len(content) > 100 else content
+            content_preview = content[-100:] if isinstance(content, str) and len(content) > 100 else (content if isinstance(content, str) else "")
             logger.warning(
                 f"⚠️ Response TRUNCATED (finish_reason=length) for model={model}. "
                 f"output_tokens may have hit max_tokens limit. "
@@ -1417,13 +1423,11 @@ class LLMClient:
         ) -> Dict[str, Any]:
             """Build kwargs for chat.completions.create().
 
-            This preserves the exact behaviour of the previous inline block:
-            model/messages/top_p, temperature, max_tokens, extra_params,
-            reasoning_effort, GLM thinking, tools/tool_choice, OpenRouter
-            headers, message preservation and DeepSeek normalisation.
+            Preserves existing behaviour: model/messages/top_p, temperature,
+            max_tokens, extra_params reasoning/GLM thinking, tools/tool_choice,
+            OpenRouter headers, reasoning_details/thought_signature logging and
+            DeepSeek assistant normalisation (list content preserved intact).
             """
-            # max_tokens НЕ включается сюда — добавляется условно ниже,
-            # чтобы None/<=0 действительно означало «параметр не отправлять».
             kwargs: Dict[str, Any] = {
                 "model": api_model,
                 "messages": request.messages,
@@ -1433,7 +1437,6 @@ class LLMClient:
             if request.temperature is not None:
                 kwargs["temperature"] = request.temperature
 
-            # === max_tokens: значение пользователя приоритетно ===
             if request.max_tokens is not None and request.max_tokens > 0:
                 effective_max_tokens = request.max_tokens
                 try:
@@ -1450,9 +1453,8 @@ class LLMClient:
                     logger.debug(f"MODEL_OUTPUT_LIMITS lookup failed (non-fatal): {e}")
                 kwargs["max_tokens"] = effective_max_tokens
 
-            # === Handle extra_params (thinking, reasoning_effort) ===
             if extra_params:
-                extra_params = dict(extra_params)  # shallow copy
+                extra_params = dict(extra_params)
             else:
                 extra_params = {}
 
@@ -1462,14 +1464,27 @@ class LLMClient:
                 if isinstance(_reasoning_cfg, dict):
                     extra_params["reasoning_effort"] = _reasoning_cfg.get("effort")
 
-            # Resolve whether this (provider, model) supports reasoning_effort as direct kwarg
             supports_re = _supports_reasoning_effort(provider, api_model)
+
+            # For CUSTOM providers consult overlay flags explicitly.
+            if provider == APIProvider.CUSTOM:
+                try:
+                    from config.provider_models import get_provider_flags
+                    _prov_name = ""
+                    try:
+                        _cd = cfg.get_model_connection_config(request.model)
+                        _prov_name = (_cd or {}).get("provider_name", "")
+                    except Exception:
+                        _prov_name = ""
+                    flags = get_provider_flags(_prov_name) if _prov_name else {}
+                    supports_re = bool(flags.get("supports_reasoning_effort") is True)
+                except Exception:
+                    supports_re = False
 
             if extra_params:
                 if "thinking" in extra_params:
                     existing = kwargs.get("extra_body") or {}
                     kwargs["extra_body"] = {**existing, "thinking": extra_params["thinking"]}
-
                     if "temperature" in kwargs:
                         del kwargs["temperature"]
                     if "top_p" in kwargs:
@@ -1481,12 +1496,10 @@ class LLMClient:
 
                 if "reasoning_effort" in extra_params:
                     if extra_params["reasoning_effort"] == "disabled":
-                        # Thinking explicitly disabled — inject extra_body for API
                         existing_body = kwargs.get("extra_body") or {}
                         kwargs["extra_body"] = {**existing_body, "thinking": {"type": "disabled"}}
                         logger.debug(f"Thinking explicitly disabled for {request.model}")
                     elif supports_re:
-                        # Model supports reasoning_effort as a direct kwarg
                         re_val = _resolve_reasoning_effort_value(
                             extra_params["reasoning_effort"], provider, api_model
                         )
@@ -1499,14 +1512,11 @@ class LLMClient:
                             f"Reasoning effort set to '{re_val}' for {request.model} (provider={provider.value})"
                         )
                     else:
-                        # Model does NOT support reasoning_effort — do not pass it.
-                        # Do NOT remove temperature/top_p (model uses them normally).
                         logger.debug(
                             f"reasoning_effort='{extra_params['reasoning_effort']}' NOT supported "
                             f"by {request.model} (provider={provider.value}); skipped"
                         )
 
-            # === Handle user's global reasoning_effort ===
             try:
                 user_reasoning_effort = cfg.get_user_reasoning_effort()
                 if user_reasoning_effort and user_reasoning_effort != "none" and "reasoning_effort" not in extra_params:
@@ -1528,7 +1538,6 @@ class LLMClient:
             except Exception:
                 pass
 
-            # === GLM glm-5-turbo thinking:disabled (for speed) when no reasoning_effort is active ===
             try:
                 re_active = "reasoning_effort" in kwargs
                 is_glm_turbo = api_model == "glm-5-turbo"
@@ -1540,20 +1549,17 @@ class LLMClient:
             except Exception:
                 pass
 
-            # === Add tools if specified ===
             if request.tools:
                 kwargs["tools"] = request.tools
                 if request.tool_choice:
                     kwargs["tool_choice"] = request.tool_choice
 
-            # === OpenRouter-specific headers ===
             if provider == APIProvider.OPENROUTER:
                 kwargs["extra_headers"] = {
                     "HTTP-Referer": "https://ai-code-agent.local",
                     "X-Title": "AI Code Agent",
                 }
 
-            # === Preserve reasoning_details and thought_signature in assistant messages ===
             for msg in kwargs.get("messages", []):
                 if msg.get("role") == "assistant":
                     if "reasoning_details" in msg:
@@ -1572,14 +1578,21 @@ class LLMClient:
                                     f"Preserving extra_content in tool_call {tc.get('id', 'unknown')}"
                                 )
 
-            # === DeepSeek-specific message handling ===
+            # DeepSeek-specific: preserve list content intact (do NOT stringify).
             if provider == APIProvider.DEEPSEEK:
                 for msg in kwargs.get("messages", []):
                     if msg.get("role") == "assistant":
-                        if "reasoning_content" not in msg:
-                            msg["reasoning_content"] = msg.get("content") or ""
-                        if msg.get("content") is None:
-                            msg["content"] = ""
+                        _content = msg.get("content")
+                        if isinstance(_content, list):
+                            # Do not stringify images/content-parts; only add
+                            # reasoning_content from an existing string content.
+                            if "reasoning_content" not in msg:
+                                msg["reasoning_content"] = ""
+                        else:
+                            if "reasoning_content" not in msg:
+                                msg["reasoning_content"] = _content or ""
+                            if msg.get("content") is None:
+                                msg["content"] = ""
 
             return kwargs
 

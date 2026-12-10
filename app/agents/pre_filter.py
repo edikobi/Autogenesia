@@ -83,9 +83,11 @@ OPTION B — DIFF-ONLY revision (optional):
 ###PlanDiff#####
 --- vN
 +++ vN+1
-@@ -2,2 +2,3 @@
- context line kept unchanged
--removed line
+@@ -1,4 +1,5 @@
+ first context line
+ second context line
+ 
+-literally removed line
 +added line
 +another added line
 ###PlanDiff#####
@@ -110,6 +112,14 @@ DOWNSTREAM BEHAVIOUR (unchanged):
 - Downstream consumers receive the LATEST canonical plan body only — never raw diff blocks (no markers, no '@@' headers, no 'NNNN|' prefixes).
 - Invalid diff responses produce NO partial write; the previous canonical plan stays intact.
 - The canonical plan is physically replaced only after a successful commit_plan(...) call.
+
+CORRECTED DIFF SYNTAX (HIGHEST PRECEDENCE):
+- Visually indented examples in earlier sections are illustrative only and MUST NOT be reproduced literally.
+- Final diff prefixes MUST be at column 0: ' ' (context), '-' (removal), '+' (addition); '@@' hunk headers and '--- vN' / '+++ vN+1' lines are also at column 0.
+- Each hunk header '@@ -start,old_count +new_start,new_count @@' MUST reflect the ACTUAL body-line counts: old_count equals the number of context+removal body lines, new_count equals the number of context+addition body lines.
+- Context lines MUST be copied from the numbered previous plan WITHOUT the 'NNNN|' numbered prefix, byte-for-byte.
+- If BOTH a full rewrite and a diff are present, the FULL REWRITE still wins.
+- The canonical file changes only after a successful commit_plan; no partial writes for invalid responses.
 """
 
 logger = logging.getLogger(__name__)
@@ -514,6 +524,8 @@ async def analyze_query(
                 system_prompt = system_prompt + "\n\n" + _NEW_PLAN_SESSION_OVERRIDE
             elif _plan_ctx is not None and _plan_ctx.get("previous_plan"):
                 system_prompt = system_prompt + "\n\n" + _PLAN_REVISION_CONTRACT_OVERRIDE
+                # Highest-precedence correction appended after the main override.
+                system_prompt = system_prompt + "\n\n" + _PLAN_REVISION_CORRECTION
         
         # Сформировать user промпт
         user_prompt = _get_prefilter_analysis_user_prompt(
@@ -572,7 +584,13 @@ async def analyze_query(
                     _final_response_policy = (
                         "Return exactly one valid output according to the PLAN "
                         "REVISION CONTRACT: OPTION A full rewrite in ###Plan##### "
-                        "markers or OPTION B a diff-only ###PlanDiff##### block."
+                        "markers or OPTION B a diff-only ###PlanDiff##### block. "
+                        "OPTION B rules: prefixes strictly at column 0 "
+                        "(single leading space for context, '-' for removal, '+' for addition); "
+                        "hunk counts must equal the actual number of context/removal "
+                        "(old_count) and context/addition (new_count) body lines; "
+                        "context lines copied from the numbered previous plan "
+                        "WITHOUT the 'NNNN|' numbered prefix."
                     )
                 final_response, tool_calls_made, final_model = await run_planning_loop(
                                     messages=messages,
@@ -603,6 +621,7 @@ async def analyze_query(
                 _next_version = int(_context.get("next_version", 1) or 1)
 
                 plan = ""
+                _first_error_text = ""
                 try:
                     _result = _ps_resolve.parse_plan_response(
                         response=final_response,
@@ -614,6 +633,7 @@ async def analyze_query(
                         plan = _result.content or ""
                     else:
                         _resolution_error = getattr(_result, "error", None)
+                        _first_error_text = str(_resolution_error or "")
                         logger.warning(
                             f"[PRE-FILTER] Plan resolution failed: {_resolution_error}"
                         )
@@ -641,6 +661,26 @@ async def analyze_query(
                     else:
                         plan = ""
 
+                if (
+                    not plan and _first_error_text
+                    and ("unreadable_diff" in _first_error_text or "invalid_range" in _first_error_text)
+                    and _prev_plan and PLAN_DIFF_MARKER in (final_response or "")
+                ):
+                    _salvaged = _salvage_plan_diff_response(final_response, _prev_plan)
+                    if _salvaged:
+                        logger.warning(
+                            f"[PRE-FILTER] Diff normalization applied (first error: {_first_error_text}); "
+                            f"re-resolving plan"
+                        )
+                        try:
+                            _retry = _ps_resolve.parse_plan_response(
+                                response=_salvaged, previous_plan=_prev_plan,
+                                previous_version=_prev_version, next_version=_next_version,
+                            )
+                            if getattr(_retry, "success", False):
+                                plan = _retry.content or ""
+                        except Exception as _retry_err:
+                            logger.warning(f"[PRE-FILTER] Salvage retry raised: {_retry_err}")
                 advice = PreFilterAdvice(
                     clarified_query=user_query,
                     possible_cause="[Planning Mode]",
@@ -2122,3 +2162,168 @@ def _empty_result() -> PreFilterResult:
         pruned_count=0,
         original_count=0,
     )
+
+
+
+_PLAN_REVISION_CORRECTION = """CORRECTED DIFF SYNTAX (HIGHEST PRECEDENCE)
+
+THIS CORRECTED EXAMPLE OVERRIDES ANY EARLIER INDENTED DIFF EXAMPLE.
+
+THREE RULES:
+1. Prefixes MUST be at column 0: one space = context, '-' = removal, '+' = addition, '@@' = hunk header. Optional '--- vN' / '+++ vN+1' lines also at column 0.
+2. Hunk counts MUST equal the actual body-line counts: old_count = number of context+removal body lines; new_count = number of context+addition body lines.
+3. Context lines MUST be copied from the numbered previous plan WITHOUT the 'NNNN|' numbered prefix, byte-for-byte.
+
+MINIMAL COLUMN-0 EXAMPLE (with an explicitly literal single-space empty context line):
+
+###PlanDiff#####
+--- vN
++++ vN+1
+@@ -1,4 +1,5 @@
+ first context line
+ second context line
+ 
+-replaced line one
++replacement line one
++added line two
+###PlanDiff#####
+
+Body-line counts: old_count=4 (three context lines including the empty single-space line + one removal); new_count=5 (three context lines + two additions). Prefixes are at column 0.
+"""
+
+
+
+def _salvage_plan_diff_response(response: str, previous_plan: str) -> Optional[str]:
+    """Salvage a plan diff response that copied the older indented example.
+
+    Safety net for AI responses that already copied the older indented example
+    format. Does NOT modify plan_state.py.
+
+    Preconditions: ``previous_plan`` non-empty; ``response`` contains a complete
+    ``PLAN_DIFF_MARKER`` pair; the extracted body contains at least one ``@@``
+    hunk header.
+
+    Normalization: only inside the first complete diff block, for each line with
+    >= 2 leading space characters, strips the visual indentation and re-emits the
+    line with its canonical column-0 prefix (``" "`` for context payload, ``-``,
+    ``+``, ``@@``, ``--- vN``, ``+++ vN+1`` kept as-is). Lines already in canonical
+    form (exactly one leading space + context text, or a line consisting of exactly
+    one space) are preserved byte-for-byte. Text outside the diff block is
+    preserved. A ``'NNNN|'`` prefix in body text is never repaired/removed.
+
+    Recounting: for each hunk, deterministically rewrites the header counts from
+    the actual body lines (old = context+removal; new = context+addition) while
+    preserving ``old_start`` and ``new_start``.
+
+    Returns the normalized full response string, or ``None`` when the body cannot
+    be recognized OR when no de-indentation/count change was actually needed
+    (identity → ``None``). Never raises.
+    """
+    try:
+        if not isinstance(previous_plan, str) or not previous_plan.strip():
+            return None
+        if not isinstance(response, str):
+            return None
+
+        marker = PLAN_DIFF_MARKER if isinstance(PLAN_DIFF_MARKER, str) else "###PlanDiff#####"
+        first = response.find(marker)
+        if first == -1:
+            return None
+        body_start = first + len(marker)
+        close = response.find(marker, body_start)
+        if close == -1:
+            return None
+
+        raw_body = response[body_start:close]
+        raw_body_lstripped = raw_body.lstrip("\r\n")
+        if "@@" not in raw_body_lstripped:
+            return None
+
+        normalized = raw_body_lstripped.replace("\r\n", "\n").replace("\r", "\n")
+        lines = normalized.split("\n")
+        if lines and lines[-1] == "" and normalized.endswith("\n"):
+            lines = lines[:-1]
+
+        _hunk_re = re.compile(r"^@@\s+-(\d+),(\d+)\s+\+(\d+),(\d+)\s+@@\s*$")
+
+        def _canonicalize(line: str) -> str:
+            """Reduce a >=2-leading-space line to canonical column-0 form."""
+            stripped = line.rstrip("\r\n")
+            leading = len(stripped) - len(stripped.lstrip(" "))
+            if leading < 2:
+                return stripped
+            payload = stripped[leading:]
+            if payload.startswith("@@"):
+                return payload
+            if payload.startswith("--- v") or payload.startswith("+++ v"):
+                return payload
+            if payload.startswith("-"):
+                return payload
+            if payload.startswith("+"):
+                return payload
+            if payload.startswith(" "):
+                return payload
+            return " " + payload
+
+        new_lines: List[str] = []
+        any_change = False
+        for line in lines:
+            if line == "":
+                new_lines.append("")
+                continue
+            leading = len(line) - len(line.lstrip(" "))
+            if leading >= 2:
+                any_change = True
+                new_lines.append(_canonicalize(line))
+            else:
+                new_lines.append(line)
+
+        recounted = list(new_lines)
+        i = 0
+        n = len(recounted)
+        while i < n:
+            m = _hunk_re.match(recounted[i])
+            if not m:
+                i += 1
+                continue
+            old_start = int(m.group(1))
+            new_start = int(m.group(3))
+            original_counts = (int(m.group(2)), int(m.group(4)))
+            j = i + 1
+            old_count = 0
+            new_count = 0
+            while j < n:
+                l = recounted[j]
+                if l.startswith("@@"):
+                    break
+                if l.startswith("--- v"):
+                    break
+                if l.startswith("+++ v"):
+                    break
+                if l == "":
+                    j += 1
+                    continue
+                first_ch = l[:1]
+                if first_ch == " ":
+                    old_count += 1
+                    new_count += 1
+                elif first_ch == "-":
+                    old_count += 1
+                elif first_ch == "+":
+                    new_count += 1
+                else:
+                    break
+                j += 1
+            if (old_count, new_count) != original_counts:
+                any_change = True
+            recounted[i] = f"@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+            i = j
+
+        if not any_change:
+            return None
+
+        new_body = "\n".join(recounted)
+        return f"{response[:body_start]}\n{new_body}\n{response[close:]}"
+    except Exception as _salvage_err:
+        logger.debug(f"_salvage_plan_diff_response failed: {_salvage_err}")
+        return None

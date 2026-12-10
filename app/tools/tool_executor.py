@@ -16,6 +16,8 @@ from app.tools.file_version_diff import file_version_diff_tool
 from app.tools.ask_user import ask_user_tool
 from app.tools.environment_info import collect_environment_info, format_environment_xml
 from app.tools.threat_scan import threat_scan_tool
+from app.services.tree_sitter_parser import get_multi_language_parser
+from app.utils.token_counter import TokenCounter
 
 from app.tools.read_file import read_file_tool
 from app.tools.list_files import list_files_tool
@@ -169,25 +171,38 @@ class ToolExecutor:
     
     def _execute_read_code_chunk(self, arguments: Dict[str, Any]) -> str:
         """
-        Execute read_code_chunk tool using SmartPythonChunker.
-        
-        UPDATED: Checks VirtualFileSystem first for staged files.
+        Execute read_code_chunk tool.
+
+        Python path: VFS-first read, temp .py file, SmartPythonChunker
+        (preserved verbatim from the Python-only contract).
+
+        Non-Python path: determine language via MultiLanguageParser; read
+        VFS-first with disk fallback; use chunk_source on the string content
+        (no temporary file, no VFS materialization). Supports chunk_name as
+        exact name, Class.method / Receiver.method, and disambiguation by kind.
+        Multiple matches yield a canonical ambiguity error listing all
+        candidates. Token count comes from TokenCounter.
         """
         file_path = arguments.get("file_path", "")
         chunk_name = arguments.get("chunk_name", "")
-        
+
+        if not file_path or not chunk_name:
+            return self._format_error("file_path and chunk_name are required")
+
         # Check VFS first for staged files
         content = None
         source = "disk"
-        
+
         if self.virtual_fs is not None:
-            staged_content = self.virtual_fs.read_file(file_path)
+            try:
+                staged_content = self.virtual_fs.read_file(file_path)
+            except Exception:
+                staged_content = None
             if staged_content is not None:
                 content = staged_content
                 source = "VFS"
                 logger.info(f"read_code_chunk: Reading '{file_path}' from VFS (staged)")
-        
-        # Fall back to disk if not in VFS
+
         if content is None:
             full_path = Path(self.project_dir) / file_path
             if not full_path.exists():
@@ -197,31 +212,38 @@ class ToolExecutor:
                 source = "disk"
             except Exception as e:
                 return self._format_error(f"Failed to read file: {e}")
-        
+
+        # Determine language
         try:
-            # Parse content with chunker
-            import tempfile
-            import os
-            
-            # SmartPythonChunker needs a file path, so write to temp file
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False, encoding='utf-8') as f:
-                f.write(content)
-                temp_path = f.name
-            
+            ml_parser = get_multi_language_parser()
+            language = ml_parser.get_language_for_file(file_path)
+        except Exception:
+            language = None
+
+        is_python_path = file_path.endswith('.py')
+
+        # === PYTHON PATH (verbatim contract) ===
+        if is_python_path or (language is None and file_path.endswith('.pyi')):
             try:
-                chunker = SmartPythonChunker()
-                chunks = chunker.chunk_file(temp_path)
-            finally:
-                os.unlink(temp_path)
-            
-            # Find target chunk
-            target_chunk = next((c for c in chunks if c.name == chunk_name), None)
-            
-            if not target_chunk:
-                return self._format_error(f"Chunk '{chunk_name}' not found in {file_path}")
-            
-            # Format response
-            return f"""<!-- Source: {source} -->
+                import tempfile
+                import os
+
+                with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False, encoding='utf-8') as f:
+                    f.write(content)
+                    temp_path = f.name
+
+                try:
+                    chunker = SmartPythonChunker()
+                    chunks = chunker.chunk_file(temp_path)
+                finally:
+                    os.unlink(temp_path)
+
+                target_chunk = next((c for c in chunks if c.name == chunk_name), None)
+
+                if not target_chunk:
+                    return self._format_error(f"Chunk '{chunk_name}' not found in {file_path}")
+
+                return f"""<!-- Source: {source} -->
 <code_chunk>
 <file>{file_path}</file>
 <name>{target_chunk.name}</name>
@@ -232,9 +254,85 @@ class ToolExecutor:
 </content>
 </code_chunk>
 """
+            except Exception as e:
+                logger.error(f"Error reading chunk: {e}")
+                return self._format_error(f"Failed to read chunk: {e}")
+
+        # === NON-PYTHON PATH ===
+        if language is None:
+            return self._format_error(f"Unsupported file type for read_code_chunk: {file_path}")
+
+        try:
+            chunks = ml_parser.chunk_source(content, language, file_path)
         except Exception as e:
-            logger.error(f"Error reading chunk: {e}")
-            return self._format_error(f"Failed to read chunk: {e}")
+            logger.error(f"chunk_source failed for {file_path}: {e}")
+            return self._format_error(f"Failed to parse chunks: {e}")
+
+        # Resolve chunk_name: "Name", "Class.method", "Receiver.method"
+        desired_parent: Optional[str] = None
+        desired_name = chunk_name
+        if "." in chunk_name:
+            parent_part, name_part = chunk_name.rsplit(".", 1)
+            desired_parent = parent_part
+            desired_name = name_part
+
+        def _matches(c) -> bool:
+            if c.name != desired_name:
+                return False
+            if desired_parent is not None:
+                return c.parent == desired_parent
+            return True
+
+        matches = [c for c in chunks if _matches(c) and c.kind != "imports"]
+
+        if not matches:
+            available = [
+                f"{c.name} ({c.kind}, parent={c.parent or '-'}, lines {c.start_line}-{c.end_line})"
+                for c in chunks if c.kind != "imports"
+            ]
+            return self._format_error(
+                f"Chunk '{chunk_name}' not found in {file_path}. Available: {available}"
+            )
+
+        if len(matches) > 1:
+            # Deterministic bare-name precedence: a class named ``X`` collides
+            # with its constructor method chunk. When exactly one class
+            # candidate exists, prefer it; otherwise keep the ambiguity error.
+            if "." not in chunk_name:
+                _class_matches = [c for c in matches if c.kind == "class"]
+                if len(_class_matches) == 1:
+                    matches = _class_matches
+            if len(matches) > 1:
+                available = [
+                    f"{c.name} ({c.kind}, parent={c.parent or '-'}, lines {c.start_line}-{c.end_line})"
+                    for c in matches
+                ]
+                return self._format_error(
+                    f"Ambiguous chunk '{chunk_name}' in {file_path}. Available: {available}"
+                )
+
+        target_chunk = matches[0]
+
+        try:
+            token_count = TokenCounter().count(target_chunk.content)
+        except Exception:
+            token_count = target_chunk.tokens or len(target_chunk.content.split())
+
+        parent_line = f"\n<parent>{target_chunk.parent}</parent>" if target_chunk.parent else ""
+        kind_line = f"\n<kind>{target_chunk.kind}</kind>"
+        tokens_line = f"\n<tokens>{token_count}</tokens>"
+
+        return f"""<!-- Source: {source} -->
+<code_chunk>
+<file>{file_path}</file>
+<name>{target_chunk.name}</name>
+<type>{target_chunk.kind}</type>
+<lines>{target_chunk.start_line}-{target_chunk.end_line}</lines>{parent_line}{kind_line}{tokens_line}
+<content>
+{target_chunk.content}
+</content>
+</code_chunk>
+"""
     
     
     
@@ -336,20 +434,22 @@ class ToolExecutor:
     
     
     def _execute_show_file_relations(self, arguments: Dict[str, Any]) -> str:
-        """Показывает связи файла в проекте."""
+        """Показывает связи файла в проекте (element_name/element_type forwarded)."""
         file_path = arguments.get("file_path", "")
-        
+
         if not file_path:
             return self._format_error("file_path is required")
-        
+
         return show_file_relations_tool(
             file_path=file_path,
             project_dir=self.project_dir,
             virtual_fs=self.virtual_fs,
             include_tests=arguments.get("include_tests", True),
             include_siblings=arguments.get("include_siblings", True),
-            max_relations=arguments.get("max_relations", 20)
-        )    
+            max_relations=arguments.get("max_relations", 20),
+            element_name=arguments.get("element_name"),
+            element_type=arguments.get("element_type", "all"),
+        )
         
     def _execute_web_search(self, arguments: Dict[str, Any]) -> str:
         """Execute web_search tool"""

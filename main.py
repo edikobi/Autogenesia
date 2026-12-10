@@ -4162,15 +4162,41 @@ async def save_attached_files_to_history(files: List[Dict[str, Any]], thread_id:
     """
     if not files or not state.history_manager:
         return []
-    
+
     saved_files = []
-    
+
     for f in files:
         filename = f.get('filename', f.get('name', 'unknown'))
-        content = f.get('content', '')
+        image_data_url = f.get('image_data_url')
         file_type = f.get('file_type', f.get('type', 'text'))
+
+        # Image branch: text-only placeholder, base64 kept only in metadata.
+        if image_data_url or file_type == 'image':
+            file_message = f"[Прикреплённое изображение: {filename}]"
+            metadata = {
+                "type": "attached_file",
+                "filename": filename,
+                "file_type": "image",
+                "image_data_url": image_data_url,
+                "original_tokens": 0,
+            }
+            try:
+                await state.history_manager.add_message(
+                    thread_id=thread_id,
+                    role="user",
+                    content=file_message,
+                    tokens=0,
+                    metadata=metadata,
+                )
+                saved_files.append(filename)
+                logger.debug(f"Image saved to history as user message: {filename}")
+            except Exception as e:
+                logger.error(f"Failed to save image {filename} to history: {e}")
+            continue
+
+        content = f.get('content', '')
         tokens = f.get('tokens', len(content) // 4)
-        
+
         # Формируем сообщение с содержимым файла
         file_message = f"[Прикреплённый файл: {filename}]\n"
         file_message += f"Тип: {file_type} | Размер: ~{tokens} токенов\n"
@@ -4178,7 +4204,7 @@ async def save_attached_files_to_history(files: List[Dict[str, Any]], thread_id:
         file_message += content[:100000]  # Лимит на размер
         if len(content) > 100000:
             file_message += "\n\n[... файл обрезан, слишком большой ...]"
-        
+
         # Метаданные
         metadata = {
             "type": "attached_file",
@@ -4186,7 +4212,7 @@ async def save_attached_files_to_history(files: List[Dict[str, Any]], thread_id:
             "file_type": file_type,
             "original_tokens": tokens,
         }
-        
+
         try:
             # Сохраняем как USER сообщение — будет в контексте!
             await state.history_manager.add_message(
@@ -4200,8 +4226,9 @@ async def save_attached_files_to_history(files: List[Dict[str, Any]], thread_id:
             logger.debug(f"File saved to history as user message: {filename}")
         except Exception as e:
             logger.error(f"Failed to save file {filename} to history: {e}")
-    
-    return saved_files    
+
+    return saved_files
+
       
         
 # ============================================================================
@@ -4219,7 +4246,7 @@ async def attach_files():
         console.print()
     
     console.print("Введите пути к файлам через запятую или по одному на строке.")
-    console.print("Поддерживаемые форматы: PDF, DOCX, TXT, MD, JSON, CSV, PY и др.")
+    console.print("Поддерживаемые форматы: PDF, DOCX, TXT, MD, JSON, CSV, PY, а также изображения PNG/JPG/JPEG/WEBP/GIF.")
     console.print("Введите 'готово' или пустую строку для завершения.")
     console.print("Введите 'очистить' для удаления всех прикреплённых файлов.\n")
     
@@ -4271,7 +4298,33 @@ async def attach_files():
             if any(f['path'] == str(file_path) for f in state.attached_files):
                 print_warning(f"Файл уже добавлен: {file_path.name}")
                 continue
-            
+
+            # Image detection: supported rasters bypass the token-count/limit path.
+            try:
+                from app.utils.file_types import FileTypeDetector as _FTD
+                from app.utils.file_parser import build_image_data_url as _build_img_url
+                _detector = _FTD()
+                _ftype = _detector.detect(str(file_path))
+                if _detector.is_image(_ftype):
+                    _data_url = _build_img_url(str(file_path))
+                    if _data_url:
+                        state.attached_files.append({
+                            'name': file_path.name,
+                            'path': str(file_path),
+                            'content': f"[Прикреплённое изображение: {file_path.name}]",
+                            'tokens': 0,
+                            'file_type': 'image',
+                            'image_data_url': _data_url,
+                        })
+                        console.print(
+                            f"[green]✓[/] Добавлен: {file_path.name} "
+                            f"(0 токенов, всего: {total_tokens:,}/{max_tokens:,})"
+                        )
+                        continue
+                    # data_url None → fall through to text path (SVG/unsupported)
+            except Exception as _img_err:
+                logger.debug(f"attach_files image detection skipped: {_img_err}")
+
             try:
                 # Читаем содержимое
                 content = await _read_file_content(file_path)
@@ -5252,6 +5305,11 @@ async def handle_ask_mode(query: str):
                         "INSERT_BEFORE": "➕ Вставить ПЕРЕД указанным элементом",
                         "INSERT_AT_END": "➕ Вставить в конец класса/файла",
                         "ADD_IMPORT": "📥 Добавить в секцию импортов",
+                        "PY_REPLACE_EXISTING": "🔁 Замена существующего фрагмента (единый Python-движок замены)",
+                        "PY_INSERT_NEW": "➕ Вставка нового кода (единый Python-движок вставки)",
+                        "PY PATCH IN METHOD/FUNCTION": "🧩 Вставка строк внутрь метода/функции",
+                        "PY REPLACE IN METHOD/FUNCTION": "🔄 Замена строк внутри метода/функции",
+                        "PY REPLACE CLASS/FUNCTION": "🔄 Замена всего класса или функции",
                     }
                     action_desc = action_descriptions.get(block.action.upper(), block.action)
                     placement_parts.append(f"**🔧 Действие:** {action_desc}")
@@ -6961,14 +7019,25 @@ async def handle_general_chat(query: str):
             current_query=query
         )
         
-        # Конвертируем ВСЮ историю (включая файлы) для оркестратора
+        # Конвертируем ВСЮ историю (включая файлы) для оркестратора.
+        # Metadata is preserved (image_data_url) so the SDK normalizer can
+        # emit vision parts; content stays a plain string here.
         history = []
         for msg in history_messages:
             # НЕ фильтруем — всё идёт в контекст!
-            history.append({"role": msg.role, "content": msg.content})
-        
+            _meta = getattr(msg, "metadata", None)
+            _image_url = _meta.get("image_data_url") if isinstance(_meta, dict) else None
+            history.append({
+                "role": msg.role,
+                "content": msg.content,
+                "image_data_url": _image_url,
+            })
+
         # DEBUG: показываем размер контекста
-        total_chars = sum(len(h["content"]) for h in history)
+        total_chars = sum(
+            len(h["content"]) if isinstance(h.get("content"), str) else 0
+            for h in history
+        )
         console.print(f"[dim]📊 Контекст: {len(history)} сообщений, ~{total_chars // 4:,} токенов[/]")
         
         # Сохраняем текущий запрос
@@ -8499,6 +8568,15 @@ async def select_provider_settings() -> None:
     available = cfg.get_available_providers()
     all_configured = cfg.get_all_configured_providers()
 
+    # Dynamic, deduplicated provider catalogue (built-ins, configured, custom).
+    try:
+        from config.provider_models import list_all_provider_names as _lapn
+        _dynamic: List[str] = list(_lapn(cfg.get_all_configured_providers()))
+    except Exception:
+        _dynamic = []
+    if not _dynamic:
+        _dynamic = list(all_configured or [])
+
     # Multi-provider notification
     if len(available) > 1:
         console.print(f"[yellow]⚠️ Доступно несколько провайдеров: {', '.join(available)}[/]")
@@ -8509,8 +8587,9 @@ async def select_provider_settings() -> None:
             pass
         console.print("[dim]   Вы можете отключить ненужные провайдеры ниже.[/]\n")
 
-    # Provider status display
-    for provider in ["openrouter", "routerai", "deepseek", "glm", "opencode_go", "qwencloud"]:
+    # Provider status display — separate numbered block headed "Доступные провайдеры"
+    console.print("\n[bold]Доступные провайдеры[/]")
+    for _i, provider in enumerate(_dynamic, 1):
         api_key = keys.get(provider, {}).get("api_key", "")
         if not api_key:
             status = "❌ отсутствует"
@@ -8520,7 +8599,11 @@ async def select_provider_settings() -> None:
                 status = f"🚫 отключён (ключ: {masked})"
             else:
                 status = f"✅ активен (ключ: {masked})"
-        console.print(f"  [{provider}] {status}")
+        console.print(f"  [{_i}] {provider} — {status}")
+    console.print(
+        "[dim]Чтобы добавить модель в существующий провайдер, выберите "
+        "[6] Модели провайдера, затем выберите провайдера из списка выше, затем add[/]"
+    )
 
     console.print(f"\n  Текущий reasoning_effort: {keys.get('reasoning_effort', 'high')}")
 
@@ -8531,16 +8614,24 @@ async def select_provider_settings() -> None:
     console.print("  [3] Отключить/включить провайдер")
     console.print("  [4] Проверить действительность ключей")
     console.print("  [5] Выбрать провайдер для фоновых ИИ-агентов")
+    console.print("  [6] Модели провайдера (добавить/удалить)")
+    console.print("  [7] Роли агентов")
+    console.print("  [8] Добавить провайдера")
+    console.print("  [9] Удалить провайдера")
     console.print("  [0] Назад")
 
     try:
-        choice = Prompt.ask("Выбор", choices=["0", "1", "2", "3", "4", "5"], default="0")
+        choice = Prompt.ask(
+            "Выбор",
+            choices=["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
+            default="0",
+        )
     except (BackException, BackToMenuException, QuitException):
         raise
 
     if choice == "1":
         # Enter key with cancel
-        providers = ["openrouter", "routerai", "deepseek", "glm", "opencode_go", "qwencloud"]
+        providers = list(_dynamic) or ["openrouter", "routerai", "deepseek", "glm", "opencode_go", "qwencloud"]
         console.print("\n[bold]Выберите провайдер:[/]")
         for i, p in enumerate(providers, 1):
             console.print(f"  [{i}] {p}")
@@ -8689,6 +8780,233 @@ async def select_provider_settings() -> None:
                 except ValueError:
                     print_error("Неверный ввод")
 
+    elif choice == "6":
+        try:
+            from config.provider_models import (
+                get_provider_models as _gpm,
+                add_user_model as _aum,
+                remove_user_model as _rum,
+                get_provider_model_details as _gpd,
+            )
+        except Exception as _imp:
+            print_error(f"CRUD моделей недоступен: {_imp}")
+            return
+        provider = prompt_with_navigation(
+            "Провайдер для управления моделями",
+            choices=list(_dynamic),
+        )
+        if not provider:
+            return
+
+        def _render_provider_models(_prov: str) -> None:
+            """Print the provider's model list (id — name [origin] roles)."""
+            try:
+                _details = _gpd(_prov)
+            except Exception:
+                _details = []
+            console.print(f"\n[bold]Модели {_prov}:[/] (всего: {len(_details)})")
+            for _d in _details:
+                _roles = ",".join(_d.get("roles") or []) or "—"
+                console.print(
+                    f"  {_d.get('id')} — {_d.get('name')} "
+                    f"[{_d.get('origin')}] {_roles}"
+                )
+            console.print()
+
+        _render_provider_models(provider)
+
+        action = prompt_with_navigation(
+            f"[{provider}] Действие: add — добавить, remove — удалить",
+            choices=["add", "remove"],
+        )
+        if not action:
+            return
+        if action == "add":
+            try:
+                _existing_ids = {m[0] for m in _gpm(provider)}
+            except Exception:
+                _existing_ids = set()
+            model_id = prompt_with_navigation(f"[{provider}] ID модели (латиница)")
+            if not model_id or not model_id.strip():
+                return
+            _mid = model_id.strip()
+            if _mid in _existing_ids:
+                if not confirm_with_navigation(
+                    f"[{provider}] Модель уже есть. Обновить имя/описание?",
+                    default=False,
+                ):
+                    print_info("Добавление отменено")
+                    return
+            display = prompt_with_navigation(
+                f"[{provider}] Отображаемое имя",
+                default=_mid,
+                show_back=False,
+            ) or _mid
+            desc = prompt_with_navigation(
+                f"[{provider}] Описание", default="", show_back=False
+            ) or ""
+            orch_flag = confirm_with_navigation(
+                f"[{provider}] Доступна роли Orchestrator?", default=True
+            )
+            gen_flag = confirm_with_navigation(
+                f"[{provider}] Доступна роли Generator?", default=False
+            )
+            roles = {}
+            if orch_flag:
+                roles["orchestrator"] = [_mid]
+            if gen_flag:
+                roles["generator"] = [_mid]
+            ok = _aum(provider, _mid, display, desc, roles=roles or None)
+            if ok:
+                try:
+                    _total = len(_gpd(provider))
+                except Exception:
+                    _total = 0
+                print_success(
+                    f"Модель {_mid} добавлена к существующим, всего стало {_total}"
+                )
+                _render_provider_models(provider)
+            else:
+                print_error("Не удалось добавить модель")
+        else:
+            models = _gpm(provider)
+            if not models:
+                print_warning(f"Нет моделей для {provider}")
+                return
+            labels = [f"{m[0]} — {m[1]}" for m in models]
+            mapping = {lbl: m[0] for lbl, m in zip(labels, models)}
+            selected = prompt_with_navigation(
+                f"[{provider}] Модель для удаления", choices=labels
+            )
+            target = mapping.get(selected or "")
+            if not target:
+                return
+            if confirm_with_navigation(
+                f"Удалить модель {target} у провайдера {provider}?",
+                default=False,
+            ):
+                ok = _rum(provider, target)
+                if ok:
+                    print_success(f"Модель {target} удалена")
+                    _render_provider_models(provider)
+                else:
+                    print_error("Не удалось удалить модель")
+
+    elif choice == "7":
+        try:
+            from config.intermediate_agent_models import (
+                list_configurable_roles as _lcr,
+                ROLE_LABELS as _RL,
+            )
+            from config.provider_models import (
+                set_role_override as _sro,
+                clear_role_override as _cro,
+                set_role_models as _srm,
+                get_role_override as _gro,
+                get_provider_models as _gpm7,
+            )
+        except Exception as _imp:
+            print_error(f"Управление ролями недоступно: {_imp}")
+            return
+        _roles = _lcr()
+        _role_labels = [f"{r} — {_RL.get(r, r)}" for r in _roles]
+        _role_pick = prompt_with_navigation("Роль для настройки", choices=_role_labels)
+        if not _role_pick:
+            return
+        try:
+            agent_name = _roles[_role_labels.index(_role_pick)]
+        except (ValueError, IndexError):
+            return
+        _cur = _gro(agent_name)
+        _cur_str = f"{_cur.get('provider')}/{_cur.get('model')}" if _cur else "авто"
+        _mode = prompt_with_navigation(
+            f"Роль `{agent_name}` (текущая: {_cur_str}). Действие",
+            choices=[
+                "set — задать модель",
+                "reset — Авто/сброс (clear_role_override)",
+                "full — Полная замена списка роли (expert, set_role_models)",
+            ],
+        )
+        if not _mode:
+            return
+        if _mode.startswith("reset"):
+            if _cro(agent_name):
+                print_success(f"Роль {agent_name}: сброшено на авто")
+            else:
+                print_error("Не удалось сбросить роль")
+            return
+        providers_avail = list(cfg.get_available_providers())
+        if not providers_avail:
+            print_warning("Нет доступных провайдеров")
+            return
+        provider = prompt_with_navigation("Провайдер", choices=providers_avail)
+        if not provider:
+            return
+        models = _gpm7(provider)
+        if not models:
+            print_warning(f"Нет моделей для {provider}")
+            return
+        labels = [f"{m[0]} — {m[1]}" for m in models]
+        mapping = {lbl: m[0] for lbl, m in zip(labels, models)}
+        selected = prompt_with_navigation("Модель", choices=labels)
+        target_model = mapping.get(selected or "")
+        if not target_model:
+            return
+        if _mode.startswith("full"):
+            ok = _srm(provider, agent_name, [target_model])
+        else:
+            ok = _sro(agent_name, provider, target_model)
+        if ok:
+            _display_provider = provider
+            _display_model = target_model
+            if not _mode.startswith("full"):
+                try:
+                    _readback = _gro(agent_name)
+                except Exception:
+                    _readback = None
+                if isinstance(_readback, dict):
+                    _rb_prov = _readback.get("provider")
+                    _rb_model = _readback.get("model")
+                    if _rb_prov and _rb_model:
+                        _display_provider = str(_rb_prov)
+                        _display_model = str(_rb_model)
+            print_success(
+                f"Роль {agent_name}: {_display_provider}/{_display_model}"
+            )
+        else:
+            print_error("Не удалось сохранить настройку роли")
+
+    elif choice == "8":
+        name = prompt_with_navigation("Имя нового провайдера (латиница)")
+        if not name or not name.strip():
+            return
+        base_url = prompt_with_navigation("Base URL (например https://api.example.com/v1)")
+        if not base_url or not base_url.strip():
+            return
+        api_key = prompt_with_navigation("API ключ")
+        if not api_key or not api_key.strip():
+            return
+        ok = cfg.add_provider(name.strip(), api_key.strip(), base_url.strip())
+        if ok:
+            print_success(f"Провайдер {name.strip()} добавлен")
+        else:
+            print_error(f"Не удалось добавить провайдера {name.strip()}")
+
+    elif choice == "9":
+        providers_to_remove = list(all_configured or [])
+        if not providers_to_remove:
+            print_warning("Нет настроенных провайдеров")
+            return
+        name = prompt_with_navigation("Провайдер для удаления", choices=providers_to_remove)
+        if not name:
+            return
+        if confirm_with_navigation(f"Точно удалить провайдера {name}?", default=False):
+            ok = cfg.remove_provider(name)
+            if ok:
+                print_success(f"Провайдер {name} удалён")
+            else:
+                print_error("Не удалось удалить провайдера")
+
     # Rebuild model lists after any change
     global AVAILABLE_ORCHESTRATOR_MODELS, AVAILABLE_GENERATOR_MODELS
     AVAILABLE_ORCHESTRATOR_MODELS = _build_available_models("orchestrator")
@@ -8827,6 +9145,9 @@ async def select_environment_access_settings() -> None:
         manual_instructions,
         probe,
         request_elevation_and_fix,
+        get_powershell_policy,
+        explain_execution_policy,
+        enable_local_scripts,
     )
 
     while True:
@@ -8849,11 +9170,12 @@ async def select_environment_access_settings() -> None:
         console.print("  [1] Исправить права автоматически (UAC/admin — «Принимаю»)")
         console.print("  [2] Создать .venv сейчас")
         console.print("  [3] Показать инструкции для моей ОС")
+        console.print("  [4] Разрешить выполнение локальных скриптов (PowerShell)")
         console.print("  [0] Назад")
 
         try:
             choice = prompt_with_navigation(
-                "Выбор", choices=["0", "1", "2", "3"], default="0"
+                "Выбор", choices=["0", "1", "2", "3", "4"], default="0"
             )
         except (BackException, BackToMenuException, QuitException):
             raise
@@ -8890,6 +9212,28 @@ async def select_environment_access_settings() -> None:
                         border_style="cyan",
                     )
                 )
+            elif choice == "4":
+                policy = get_powershell_policy()
+                try:
+                    policies = policy.get("policies", {}) if isinstance(policy, dict) else {}
+                    current_user_policy = policies.get("CurrentUser", "неизвестно")
+                except Exception:
+                    current_user_policy = "неизвестно"
+                console.print(Panel(
+                    explain_execution_policy()
+                    + f"\n\nТекущая политика CurrentUser: {current_user_policy}",
+                    title="⚙️ PowerShell ExecutionPolicy",
+                    border_style="cyan",
+                ))
+                if confirm_with_navigation(
+                    "Выполнить Set-ExecutionPolicy RemoteSigned -Scope CurrentUser? [y/N]",
+                    default=False,
+                ):
+                    ok, message = enable_local_scripts(project_dir)
+                    if ok:
+                        print_success(message)
+                    else:
+                        print_warning(message)
         except (BackException, BackToMenuException, QuitException):
             raise
         except Exception as exc:
@@ -8899,15 +9243,19 @@ async def select_environment_access_settings() -> None:
 
 
 async def select_mcp_settings() -> None:
-    """Меню управления MCP-серверами (подключение, добавление, тест).
+    """Меню управления MCP-серверами (подключение, добавление, тест, uv, help).
 
     Все блокирующие вызовы менеджера — с собственным timeout; навигационные
     исключения пробрасываются наверх и гасятся в ``main_menu_loop``.
     """
-    import shlex
+    from app.mcp.bootstrap import split_args_line
 
     from app.mcp import get_mcp_manager
-    from app.mcp.config_store import default_entry, load_servers
+    from app.mcp.config_store import (
+        default_entry,
+        load_servers,
+        normalize_command_entry,
+    )
 
     manager = get_mcp_manager()
 
@@ -8925,6 +9273,7 @@ async def select_mcp_settings() -> None:
             table.add_column("Подключён")
             table.add_column("Инструментов")
             table.add_column("Назначение")
+            table.add_column("Launcher", max_width=40)
             table.add_column("Ошибка", max_width=40)
             for item in status_list:
                 target_agents = item.get("target_agents", "all")
@@ -8933,6 +9282,12 @@ async def select_mcp_settings() -> None:
                     "tester": "Тестировщик",
                     "all": "Все агенты",
                 }.get(target_agents, "Все агенты")
+                _cmd = item.get("command") or ""
+                _args_joined = " ".join(str(a) for a in (item.get("args") or []))
+                if _cmd:
+                    launcher = _cmd + (" " + _args_joined if _args_joined else "")
+                else:
+                    launcher = ""
                 table.add_row(
                     str(item.get("name", "")),
                     str(item.get("transport", "")),
@@ -8940,6 +9295,7 @@ async def select_mcp_settings() -> None:
                     "✅" if item.get("connected") else "—",
                     str(item.get("tool_count", 0)),
                     scope_label,
+                    launcher,
                     str(item.get("error") or ""),
                 )
             console.print(table)
@@ -8949,11 +9305,17 @@ async def select_mcp_settings() -> None:
         console.print("  [2] Включить/выключить")
         console.print("  [3] Удалить")
         console.print("  [4] Проверить подключение")
+        console.print("  [5] Установить SDK mcp")
+        console.print("  [6] Установить пакет сервера (pip)")
+        console.print("  [7] Установить uv (для uvx-серверов)")
+        console.print("  [8] Справка: что такое transport")
         console.print("  [0] Назад")
 
         try:
             choice = prompt_with_navigation(
-                "Выбор", choices=["0", "1", "2", "3", "4"], default="0"
+                "Выбор",
+                choices=["0", "1", "2", "3", "4", "5", "6", "7", "8"],
+                default="0",
             )
         except (BackException, BackToMenuException, QuitException):
             raise
@@ -8966,6 +9328,9 @@ async def select_mcp_settings() -> None:
                 name = prompt_with_navigation("Имя сервера (латиница)")
                 if not name or not name.strip():
                     continue
+
+                print_mcp_transport_help()
+
                 transport = prompt_with_navigation(
                     "Transport (stdio/http/sse)",
                     choices=["stdio", "http", "sse"],
@@ -9008,17 +9373,18 @@ async def select_mcp_settings() -> None:
 
                 if transport == "stdio":
                     command = prompt_with_navigation(
-                        "Команда (например npx)"
+                        "Команда — имя исполняемого файла (uvx / npx / python) "
+                        "или полный путь к нему; аргументы — в следующем поле"
                     )
                     if not command or not command.strip():
                         print_warning("Команда обязательна для transport=stdio")
                         continue
                     entry["command"] = command.strip()
                     args_raw = prompt_with_navigation(
-                        "Аргументы через пробел (Enter — нет)", default=""
+                        "Аргументы через пробел (например: blenderwright)", default=""
                     )
                     if args_raw and args_raw.strip():
-                        entry["args"] = shlex.split(args_raw)
+                        entry["args"] = split_args_line(args_raw)
                 else:
                     url = prompt_with_navigation("URL")
                     if not url or not url.strip():
@@ -9029,16 +9395,21 @@ async def select_mcp_settings() -> None:
                     entry["url"] = url.strip()
 
                 timeout_raw = prompt_with_navigation(
-                    "Timeout, сек (Enter = 60)", default=""
+                    "Timeout, сек (по умолчанию 60)", default=""
                 )
                 if timeout_raw and timeout_raw.strip().isdigit():
                     entry["timeout"] = int(timeout_raw.strip())
+
+                entry, notice = normalize_command_entry(entry)
+                if notice:
+                    print_info(notice)
 
                 ok, msg = manager.add_server(entry)
                 if ok:
                     print_success(msg)
                 else:
                     print_warning(msg)
+                print_info("Далее: [4] Проверить подключение или [0] Назад")
 
             elif choice == "2":
                 servers = load_servers()
@@ -9048,19 +9419,36 @@ async def select_mcp_settings() -> None:
                 for idx, item in enumerate(servers, 1):
                     mark = "✅" if item.get("enabled", True) else "🚫"
                     console.print(f"   [{idx}] {item.get('name', '')} {mark}")
-                name = prompt_with_navigation("Имя сервера")
-                target = next(
-                    (s for s in servers if s.get("name") == name), None
+                console.print(
+                    "[dim]Можно ввести номер сервера из списка или его имя.[/]"
                 )
-                if target is None:
+                name = prompt_with_navigation("Имя или номер сервера")
+                canonical = _resolve_mcp_server_name(servers, name)
+                if canonical is None:
                     print_warning(f"Сервер не найден: {name}")
                     continue
-                current_enabled = target.get("enabled", True)
-                manager.set_enabled(name, not current_enabled)
-                print_info(
-                    f"Сервер {name} "
-                    f"{'включён' if not current_enabled else 'выключен'}"
+                target = next(
+                    (s for s in servers if s.get("name") == canonical), None
                 )
+                current_enabled = (target or {}).get("enabled", True)
+                ok, msg = manager.set_enabled(canonical, not current_enabled)
+                if ok:
+                    print_info(msg)
+                else:
+                    print_error(msg)
+                try:
+                    refreshed = manager.status()
+                    if refreshed:
+                        console.print("\n[bold]Обновлённое состояние серверов:[/]")
+                        for it in refreshed:
+                            _state = "✅" if it.get("enabled") else "🚫"
+                            _conn = "подключён" if it.get("connected") else "не подключён"
+                            console.print(
+                                f"   {it.get('name', '')} {_state} ({_conn})"
+                            )
+                except Exception:
+                    pass
+                print_navigation_hint()
 
             elif choice == "3":
                 servers = load_servers()
@@ -9069,14 +9457,37 @@ async def select_mcp_settings() -> None:
                     continue
                 for idx, item in enumerate(servers, 1):
                     console.print(f"   [{idx}] {item.get('name', '')}")
-                name = prompt_with_navigation("Имя сервера для удаления")
-                if not name:
+                console.print(
+                    "[dim]Можно ввести номер сервера из списка или его имя.[/]"
+                )
+                name = prompt_with_navigation("Имя или номер сервера для удаления")
+                canonical = _resolve_mcp_server_name(servers, name)
+                if canonical is None:
+                    print_warning(f"Сервер не найден: {name}")
                     continue
                 if confirm_with_navigation(
-                    f"Точно удалить сервер '{name}'?", default=False
+                    f"Точно удалить сервер '{canonical}'? Будет удалён только конфиг; "
+                    f"артефакты .ai-agent/mcp_outputs останутся.",
+                    default=False,
                 ):
-                    manager.remove_server(name)
-                    print_info(f"Сервер {name} удалён")
+                    ok, msg = manager.remove_server(canonical)
+                    if ok:
+                        print_success(msg)
+                    else:
+                        print_error(msg)
+                        print_navigation_hint()
+                    try:
+                        refreshed = manager.status()
+                        if refreshed:
+                            console.print("\n[bold]Обновлённое состояние серверов:[/]")
+                            for it in refreshed:
+                                _state = "✅" if it.get("enabled") else "🚫"
+                                _conn = "подключён" if it.get("connected") else "не подключён"
+                                console.print(
+                                    f"   {it.get('name', '')} {_state} ({_conn})"
+                                )
+                    except Exception:
+                        pass
 
             elif choice == "4":
                 servers = load_servers()
@@ -9085,19 +9496,155 @@ async def select_mcp_settings() -> None:
                     continue
                 for idx, item in enumerate(servers, 1):
                     console.print(f"   [{idx}] {item.get('name', '')}")
-                name = prompt_with_navigation("Имя сервера для проверки")
-                if not name:
+                console.print(
+                    "[dim]Можно ввести номер сервера из списка или его имя.[/]"
+                )
+                name = prompt_with_navigation("Имя или номер сервера для проверки")
+                canonical = _resolve_mcp_server_name(servers, name)
+                if canonical is None:
+                    print_warning(f"Сервер не найден: {name}")
                     continue
-                ok, msg = manager.test_connection(name)
+                ok, msg = manager.test_connection(canonical)
                 if ok:
                     print_success(msg)
                 else:
                     print_warning(msg)
+                try:
+                    refreshed = manager.status()
+                    if refreshed:
+                        console.print("\n[bold]Обновлённое состояние серверов:[/]")
+                        for it in refreshed:
+                            _state = "✅" if it.get("enabled") else "🚫"
+                            _conn = "подключён" if it.get("connected") else "не подключён"
+                            console.print(
+                                f"   {it.get('name', '')} {_state} ({_conn})"
+                            )
+                except Exception:
+                    pass
+
+            elif choice == "5":
+                console.print("\n[bold]Установка SDK mcp[/]")
+                console.print("[dim]Будет выполнен: python -m pip install mcp[/]")
+                if confirm_with_navigation(
+                    "Установить SDK mcp через pip?",
+                    default=False,
+                ):
+                    from app.mcp import bootstrap as _mcp_bootstrap
+                    ok, msg = _mcp_bootstrap.ensure_mcp_sdk(allow_install=True)
+                    if ok:
+                        print_success(msg)
+                    else:
+                        print_warning(msg)
+                    print_info("Далее: [4] Проверить подключение или [0] Назад")
+
+            elif choice == "6":
+                package = prompt_with_navigation(
+                    "Имя pip-пакета для установки", show_menu=False
+                )
+                if not package or not package.strip():
+                    continue
+                if confirm_with_navigation(
+                    f"Установить пакет '{package.strip()}' через pip?",
+                    default=False,
+                ):
+                    from app.mcp import bootstrap as _mcp_bootstrap
+                    ok, msg = _mcp_bootstrap.install_server_package(package.strip())
+                    if ok:
+                        print_success(msg)
+                    else:
+                        print_warning(msg)
+                    print_info("Далее: [4] Проверить подключение или [0] Назад")
+
+            elif choice == "7":
+                console.print("\n[bold]Установка uv / uvx[/]")
+                if confirm_with_navigation(
+                    "Будет выполнен: python -m pip install uv "
+                    "(даёт команды uv и uvx). Установить?",
+                    default=False,
+                ):
+                    from app.mcp import bootstrap as _mcp_bootstrap
+                    ok, msg = _mcp_bootstrap.install_server_package("uv")
+                    if ok:
+                        print_success(msg)
+                    else:
+                        print_warning(msg)
+                    try:
+                        from app.mcp.bootstrap import resolve_launcher_extended
+                        _uvx_path, _uvx_hint = resolve_launcher_extended("uvx")
+                    except Exception:
+                        _uvx_path, _uvx_hint = "", ""
+                    try:
+                        if not _uvx_hint:
+                            print_success(f"uvx найден: {_uvx_path}.")
+                        else:
+                            print_info(
+                                "uvx пока не найден в PATH — перезапустите "
+                                "приложение или укажите полный путь в поле «Команда»."
+                            )
+                    except Exception:
+                        pass
+                    print_info(
+                        "Готово. Повторите [1] Добавить сервер и "
+                        "[4] Проверить подключение."
+                    )
+
+            elif choice == "8":
+                print_mcp_transport_help(with_examples=True)
+                print_navigation_hint()
+
         except (BackException, BackToMenuException, QuitException):
             raise
         except Exception as exc:
             logger.error(f"mcp action failed: {exc}", exc_info=True)
             print_error(f"Ошибка выполнения действия: {exc}")
+
+
+
+def _resolve_mcp_server_name(servers: List[Dict], raw: str) -> Optional[str]:
+    """Resolve raw user input (name or 1-based index) to a canonical server name.
+
+    Resolution order: (1) ``str(raw).strip()`` as a 1-based decimal index into
+    ``servers``; (2) exact ``s.get('name') == raw``; (3) strip/casefold match.
+    Returns the canonical stored name or ``None``. Never raises, no I/O.
+    """
+    try:
+        if not isinstance(servers, list) or not servers:
+            return None
+        _raw = "" if raw is None else str(raw)
+        _stripped = _raw.strip()
+        if _stripped:
+            try:
+                _idx = int(_stripped)
+                if 1 <= _idx <= len(servers):
+                    _entry = servers[_idx - 1]
+                    if isinstance(_entry, dict):
+                        _name = _entry.get("name")
+                        if _name:
+                            return str(_name)
+            except (ValueError, TypeError):
+                pass
+
+        for s in servers:
+            if not isinstance(s, dict):
+                continue
+            if s.get("name") == raw:
+                return str(s.get("name"))
+
+        _target = _stripped.casefold()
+        if not _target:
+            return None
+        for s in servers:
+            if not isinstance(s, dict):
+                continue
+            try:
+                if str(s.get("name", "")).strip().casefold() == _target:
+                    return str(s.get("name"))
+            except Exception:
+                continue
+        return None
+    except Exception:
+        return None
+
 
 
 
@@ -9165,6 +9712,45 @@ def reconcile_project_plan_state(project_dir: str, strategy: str = "report") -> 
     else:
         logger.info(f"reconcile_project_plan_state: strategy applied: {strategy}")
     return result
+
+
+
+def print_mcp_transport_help(with_examples: bool = False) -> None:
+    """Печать справки по transport с опциональными JSON-примерами.
+
+    Импортирует ``transport_help_lines``/``default_entry`` локально, чтобы не
+    трогать модульные импорты. Никогда не бросает наружу: любой сбой отрисовки
+    примера просто пропускается, основные строки справки печатаются всё равно.
+    """
+    from app.mcp.config_store import default_entry, transport_help_lines
+
+    try:
+        console.print("[bold]📖 Что такое transport и когда выбирать[/]")
+        for line in transport_help_lines():
+            console.print(line)
+    except Exception:
+        pass
+
+    if not with_examples:
+        return
+
+    import json
+
+    specs = (
+        ("fetch", "stdio", {"command": "uvx", "args": ["mcp-server-fetch"], "url": None}),
+        ("remote", "http", {"command": None, "args": [], "url": "https://example.com/mcp"}),
+        ("remote-sse", "sse", {"command": None, "args": [], "url": "https://example.com/sse"}),
+    )
+    for ename, etransport, overrides in specs:
+        try:
+            example = default_entry(ename, etransport)
+            for key, value in overrides.items():
+                example[key] = value
+            rendered = json.dumps(example, ensure_ascii=False, indent=2)
+            console.print(f"\n[dim]Пример ({etransport}):[/]")
+            console.print(rendered)
+        except Exception:
+            continue
 
 
 if __name__ == "__main__":

@@ -75,7 +75,22 @@ def classify_staging_error(error_message: str, mode: Optional[str] = None) -> "S
     if "class" in error_lower and "not found" in error_lower:
         return StagingErrorType.CLASS_NOT_FOUND
     if ("pattern" in error_lower or "anchor" in error_lower) and "not found" in error_lower:
-        if mode in ("DIFF_REPLACE", "REPLACE_GLOBAL"):
+        _mode_u = normalize_python_mode_name(mode)
+        _replace_family = {
+            "PY_REPLACE_EXISTING",
+            "PY REPLACE IN METHOD/FUNCTION",
+            "PY REPLACE CLASS/FUNCTION",
+            "REPLACE_GLOBAL",
+            "DIFF_REPLACE",
+            "REPLACE IN METHOD/FUNCTION",
+            "REPLACE CLASS/FUNCTION",
+            "REPLACE_IMPORT",
+            "REPLACE_IN_CLASS",
+            "MODIFY_ATTRIBUTE",
+            "MODIFY_GLOBAL",
+            "REPLACE_CONSTANT",
+        }
+        if _mode_u in _replace_family:
             return StagingErrorType.REPLACE_PATTERN_NOT_FOUND
         return StagingErrorType.INSERT_PATTERN_NOT_FOUND
     if "insert_after_target" in error_lower and "not found" in error_lower:
@@ -100,6 +115,13 @@ def classify_staging_error(error_message: str, mode: Optional[str] = None) -> "S
         return StagingErrorType.SYNTAX_VALIDATION_FAILED
     if "ai syntax fixer crashed" in error_lower:
         return StagingErrorType.SYNTAX_VALIDATION_FAILED
+    # NEW: fixed-engine syntax refusals must not fall through to UNKNOWN.
+    if "produced invalid syntax" in error_lower:
+        return StagingErrorType.SYNTAX_VALIDATION_FAILED
+    if "is still invalid" in error_lower:
+        return StagingErrorType.SYNTAX_VALIDATION_FAILED
+    if "still invalid — refusing" in error_lower:
+        return StagingErrorType.SYNTAX_VALIDATION_FAILED
     
     # 4. MISSING PARAMETERS
     if "target_class" in error_lower and "required" in error_lower:
@@ -110,6 +132,9 @@ def classify_staging_error(error_message: str, mode: Optional[str] = None) -> "S
         return StagingErrorType.MISSING_TARGET_FUNCTION
     if "replace_pattern" in error_lower and "required" in error_lower:
         return StagingErrorType.REPLACE_PATTERN_NOT_FOUND    
+    if "requires exactly one of" in error_lower:
+        return StagingErrorType.INVALID_TARGET_SELECTION
+    
     
     # 5. MISC
     if "unknown mode" in error_lower or "valid modes" in error_lower:
@@ -153,6 +178,7 @@ class ModifyMode(Enum):
     REPLACE_IN_FUNCTION = "replace_in_function" # Заменить код внутри функции
     ADD_NEW_FUNCTION = "add_new_function"      # Добавить новую функцию
     REPLACE_GLOBAL = "replace_global"          # Заменить глобальную переменную/константу
+    PY_REPLACE_CLASS_FUNCTION = "py_replace_class_function"  # Заменить класс ИЛИ функцию (групповой)
     ADD_NEW_CLASS = "add_new_class"            # Добавить новый класс
 
 
@@ -446,13 +472,40 @@ class FileModifier:
         "REPLACE_CONSTANT": ModifyMode.REPLACE_GLOBAL,  # Алиас
 
         "ADD_NEW_CLASS": ModifyMode.ADD_NEW_CLASS,
+        # === Canonical AI-facing Python-only mode names (task 2) ===
+        "PY_REPLACE_EXISTING": ModifyMode.REPLACE_GLOBAL,
+        "PY_INSERT_NEW": ModifyMode.INSERT_INTO_FILE,
+        "PY PATCH IN METHOD/FUNCTION": ModifyMode.PATCH_METHOD,
+        "PY REPLACE IN METHOD/FUNCTION": ModifyMode.REPLACE_IN_METHOD,
+        "PY REPLACE CLASS/FUNCTION": ModifyMode.PY_REPLACE_CLASS_FUNCTION,
+        # Hidden transitional aliases without the PY prefix
+        "PATCH IN METHOD/FUNCTION": ModifyMode.PATCH_METHOD,
+        "REPLACE IN METHOD/FUNCTION": ModifyMode.REPLACE_IN_METHOD,
+        "REPLACE CLASS/FUNCTION": ModifyMode.PY_REPLACE_CLASS_FUNCTION,
     }
     
     # DIFF modes for non-Python languages (handled separately via apply_multilang_diff)
     DIFF_MODES: set = {"DIFF_INSERT", "DIFF_REPLACE", "DIFF_REPLACE_TARGET", "DIFF_INSERT_TARGET"}
+    # Canonical AI-facing vocabulary advertised in staging feedback.
+    AI_FACING_MODES: Tuple[str, ...] = (
+        "REPLACE_FILE",
+        "REPLACE_METHOD",
+        "INSERT_INTO_CLASS",
+        "PY REPLACE CLASS/FUNCTION",
+        "PY PATCH IN METHOD/FUNCTION",
+        "PY REPLACE IN METHOD/FUNCTION",
+        "PY_REPLACE_EXISTING",
+        "PY_INSERT_NEW",
+        "DIFF_INSERT",
+        "DIFF_REPLACE",
+        "DIFF_REPLACE_TARGET",
+        "DIFF_INSERT_TARGET",
+    )
     # Extensions for code files that REQUIRE Tree-sitter/Syntax validation
     SUPPORTED_CODE_EXTENSIONS: frozenset[str] = frozenset({
-        '.py', '.java', '.js', '.jsx', '.ts', '.tsx', '.go', '.c', '.cpp', '.cs'
+        '.py', '.java', '.js', '.jsx', '.ts', '.tsx',
+        '.cts', '.mts', '.cjs', '.mjs',
+        '.go', '.c', '.cpp', '.cs'
     })
 
     def is_plain_text_file(self, file_path: str) -> bool:
@@ -508,6 +561,9 @@ class FileModifier:
             
             elif mode == ModifyMode.REPLACE_CLASS:
                 result = self._replace_class(existing_content, instruction)
+
+            elif mode == ModifyMode.PY_REPLACE_CLASS_FUNCTION:
+                result = self._replace_class_function(existing_content, instruction)
             
             elif mode == ModifyMode.INSERT_IMPORT:
                 result = self._insert_import(existing_content, instruction)
@@ -791,13 +847,16 @@ class FileModifier:
                 return result
 
             # BRANCH B: non-Python code files (Go/Java/JS/TS) — lightweight validation only
-            non_python_extensions = {'.java', '.js', '.jsx', '.ts', '.tsx', '.go'}
+            non_python_extensions = {'.java', '.js', '.jsx', '.cjs', '.mjs', '.ts', '.tsx', '.cts', '.mts', '.go'}
             if file_ext in non_python_extensions:
                 if result.success and result.new_content:
                     language_map = {
                         '.java': 'java', '.js': 'javascript', '.jsx': 'jsx',
-                        '.ts': 'typescript', '.tsx': 'tsx', '.go': 'go',
-                    }
+                        '.cjs': 'javascript', '.mjs': 'javascript',
+                        '.ts': 'typescript', '.tsx': 'tsx',
+                        '.cts': 'typescript', '.mts': 'typescript',
+                        '.go': 'go',
+                    }                    
                     language = language_map.get(file_ext)
                     if language:
                         is_valid, errors = self._validate_multilang_syntax(result.new_content, language)
@@ -902,11 +961,11 @@ class FileModifier:
         Apply a single code block to content (VFS-aware).
         Delegates actual modification logic to self.apply() for Python modes,
         or to self.apply_multilang_diff() for DIFF modes (non-Python languages).
-        
+
         Args:
             existing_content: Current file content from VFS
             block: ParsedCodeBlock with mode and code
-        
+
         Returns:
             ApplyResult with success status, new_content, and error info
         """
@@ -919,11 +978,25 @@ class FileModifier:
             error_type=None,
             new_content=None
         )
-        
+
+        # Resolve cross-language mode correction BEFORE dispatch (idempotent).
+        (_effective_mode, _was_corrected, _original_mode) = _resolve_mode_for_language(block)
+
+        # Complete missing required target metadata on wrong-language-correction only.
+        block = _block_with_correction_metadata(block)
+
+        if _was_corrected:
+            logger.warning(
+                f"Mode/language correction: file={block.file_path}, "
+                f"requested={_original_mode}, "
+                f"family={_detect_mode_language_family(block.file_path)}, "
+                f"applied={_effective_mode}"
+            )
+
         # === HANDLE DIFF MODES FOR NON-PYTHON LANGUAGES ===
-        if block.mode in self.DIFF_MODES:
+        if _effective_mode in self.DIFF_MODES:
             # Route to multi-language diff handler
-            
+
             try:
                 # Determine language from block or file extension
                 # CRITICAL FIX: Для .tsx и .jsx всегда принудительно используем нужный парсер,
@@ -936,24 +1009,29 @@ class FileModifier:
                 else:
                     language = block.language
                 if not language:
-                                        
+
                     # Infer from file extension
                     ext = Path(block.file_path).suffix.lower()
                     ext_to_lang = {
                         '.js': 'javascript',
                         '.jsx': 'jsx',
+                        '.cjs': 'javascript',
+                        '.mjs': 'javascript',
                         '.ts': 'typescript',
                         '.tsx': 'tsx',
+                        '.cts': 'typescript',
+                        '.mts': 'typescript',
                         '.go': 'go',
                         '.java': 'java',
-                    }
+                    }                    
+                    
                     language = ext_to_lang.get(ext)
-                
+
                 if not language:
                     result.message = f"Cannot determine language for DIFF mode. File: {block.file_path}"
-                    result.error_type = classify_staging_error(result.message, block.mode)
+                    result.error_type = classify_staging_error(result.message, _effective_mode)
                     return result
-                
+
                 # Create MultiLangDiffInstruction
                 diff_instruction = MultiLangDiffInstruction(
                     file_path=block.file_path,
@@ -968,46 +1046,56 @@ class FileModifier:
                     insert_before_target=block.insert_before_target,
                     replace_pattern=block.replace_pattern,
                     replace_pattern_line=block.replace_pattern_line,
-                    replace_pattern_line_end=block.replace_pattern_line_end, 
-                    mode=block.mode,
+                    replace_pattern_line_end=block.replace_pattern_line_end,
+                    mode=_effective_mode,
                 )
-                
+
                 # Apply multi-language diff
                 modify_result = self.apply_multilang_diff(existing_content, diff_instruction)
-                
+
                 # Map ModifyResult to ApplyResult
                 result.success = modify_result.success
                 result.message = modify_result.message
                 result.changes_made = modify_result.changes_made
                 result.new_content = modify_result.new_content
                 result.broken_content = modify_result.broken_content  # propagate for non-Python AI fixer
-                
+
                 if not result.success:
-                    result.error_type = classify_staging_error(result.message, block.mode)
-                
+                    result.error_type = classify_staging_error(result.message, _effective_mode)
+                else:
+                    if _was_corrected:
+                        try:
+                            result.changes_made.append(
+                                f"Mode/language correction: {_original_mode} → {_effective_mode}"
+                            )
+                        except Exception:
+                            pass
+
                 return result
-                
+
             except Exception as e:
                 result.message = f"Failed to apply DIFF block: {str(e)}"
-                result.error_type = classify_staging_error(result.message, block.mode)
+                result.error_type = classify_staging_error(result.message, _effective_mode)
                 return result
-        
+
         # === HANDLE STANDARD PYTHON MODES ===
+        _mode_key = normalize_python_mode_name(_effective_mode)
         # Validate mode
-        if block.mode not in self.MODE_MAPPING:
-            result.message = f"Unknown mode: {block.mode}. Valid modes: {', '.join(list(self.MODE_MAPPING.keys()) + list(self.DIFF_MODES))}"
-            result.error_type = classify_staging_error(result.message, block.mode)
+        if _mode_key not in self.MODE_MAPPING:
+            result.message = f"Unknown mode: {block.mode}. Valid modes: {', '.join(self.AI_FACING_MODES)}"
+            result.error_type = classify_staging_error(result.message, _effective_mode)
             return result
-        
+
         try:
-            # Map ParsedCodeBlock to ModifyInstruction
+            # Map ParsedCodeBlock to ModifyInstruction (grouped-target normalization)
+            _norm_method, _norm_class = self._normalized_grouped_targets(block)
             instruction = ModifyInstruction(
-                mode=self.MODE_MAPPING[block.mode],
+                mode=self.MODE_MAPPING[_mode_key],
                 code=block.code,
-                target_class=block.target_class,
-                target_method=block.target_method,
+                target_class=_norm_class,
+                target_method=_norm_method,
                 target_function=block.target_function,
-                target_attribute=block.target_attribute, 
+                target_attribute=block.target_attribute,
                 insert_after=block.insert_after,
                 insert_before=block.insert_before,
                 replace_pattern=block.replace_pattern,
@@ -1016,27 +1104,342 @@ class FileModifier:
                 preserve_imports=True,  # Always preserve imports
                 auto_format=True        # Always auto-format
             )
-            
+
             #  Отладочный лог
             logger.info(f"DEBUG REPLACE_PATTERN_LINE: Mode={block.mode}, Hint={block.replace_pattern_line}, Pattern={block.replace_pattern}")
-            
+
             # Delegate to unified apply logic (includes Tree-sitter & auto-correct)
             modify_result = self.apply(existing_content, instruction)
-            
+
             # Map ModifyResult to ApplyResult
             result.success = modify_result.success
             result.message = modify_result.message
             result.changes_made = modify_result.changes_made
             result.new_content = modify_result.new_content
-            
+
             if not result.success:
-                result.error_type = classify_staging_error(result.message, block.mode)
-                
+                # Prefer the engine-provided StagingErrorType (e.g.
+                # SYNTAX_VALIDATION_FAILED from the fixed engines) so canonical
+                # mode semantics survive in feedback and UNKNOWN is avoided.
+                _preset_err = getattr(modify_result, "error_type", None)
+                if _preset_err is not None:
+                    result.error_type = _preset_err
+                else:
+                    result.error_type = classify_staging_error(result.message, _effective_mode)
+            else:
+                if _was_corrected:
+                    try:
+                        result.changes_made.append(
+                            f"Mode/language correction: {_original_mode} → {_effective_mode}"
+                        )
+                    except Exception:
+                        pass
+
         except Exception as e:
             result.message = f"Failed to apply block: {str(e)}"
-            result.error_type = classify_staging_error(result.message, block.mode)
-            
+            result.error_type = classify_staging_error(result.message, _effective_mode)
+
         return result
+
+    def _normalized_grouped_targets(self, block: ParsedCodeBlock) -> Tuple[Optional[str], Optional[str]]:
+        """Return ``(target_method, target_class)`` normalized for grouped modes.
+
+        For ``PY PATCH IN METHOD/FUNCTION`` and ``PY REPLACE IN METHOD/FUNCTION``
+        (and their hidden no-PY aliases), ``target_method`` falls back to
+        ``target_function`` so the existing ``_patch_method`` /
+        ``_replace_in_method`` handlers can locate the function. All other modes
+        return the block fields unchanged. Never raises; trims whitespace;
+        comparison is case-insensitive on ``block.mode``.
+        """
+        try:
+            _mode_u = (block.mode or "").strip().upper()
+
+            _mode_u = normalize_python_mode_name(_mode_u)
+            _grouped = {
+                "PY PATCH IN METHOD/FUNCTION",
+                "PY REPLACE IN METHOD/FUNCTION",
+                "PATCH IN METHOD/FUNCTION",
+                "REPLACE IN METHOD/FUNCTION",
+            }
+            _method = block.target_method
+            _class = block.target_class
+            if _mode_u in _grouped:
+                _candidate = block.target_method or block.target_function
+                _method = _candidate.strip() if isinstance(_candidate, str) else _candidate
+                _class = block.target_class.strip() if isinstance(block.target_class, str) else block.target_class
+            return (_method, _class)
+        except Exception:
+            return (block.target_method, block.target_class)
+
+    def _python_scope_target_requested(self, instruction: ModifyInstruction) -> bool:
+        """Return True when the instruction names at least one Python target field.
+
+        Read-only, internal scope-boundary indicator. Returns ``True`` when any
+        of ``target_class``, ``target_method``, ``target_function`` or
+        ``target_attribute`` is a non-empty stripped string, and ``False``
+        otherwise. Never raises and does not mutate ``instruction``. This is
+        not an external data contract and not a handler dispatcher — it only
+        tells callers whether a target was requested so they can enforce
+        strict, target-scoped search bounds.
+        """
+        def _is_named(value: Any) -> bool:
+            """True when ``value`` is a non-empty stripped string."""
+            try:
+                return (
+                    isinstance(value, str)
+                    and bool(value.strip())
+                )
+            except Exception:
+                return False
+
+        try:
+            return bool(
+                _is_named(getattr(instruction, "target_class", None))
+                or _is_named(getattr(instruction, "target_method", None))
+                or _is_named(getattr(instruction, "target_function", None))
+                or _is_named(getattr(instruction, "target_attribute", None))
+            )
+        except Exception:
+            return False
+
+    def _resolve_python_search_scope(
+        self,
+        existing_content: str,
+        instruction: ModifyInstruction,
+    ) -> Tuple[int, int]:
+        """Resolve strict 0-indexed, exclusive search bounds for Python handlers.
+
+        Strict, non-mutating resolver:
+        - With NO target field (``target_class``/``target_method``/
+          ``target_function``/``target_attribute``), returns the whole-file
+          scope ``(0, len(lines))``.
+        - With ANY target field present, only the span of that named target
+          is allowed. Unresolved, failed, ambiguous, parser-absent or
+          parsing-exception cases return the safe empty interval ``(0, 0)``
+          so callers produce a staging refusal — the resolver never silently
+          widens an unresolved target to whole-file scope.
+        - Target fields determine SEARCH BOUNDS only; they never select a
+          different insertion/replacement handler.
+
+        Tree-sitter precedence (0-indexed start via ``start_line - 1``,
+        exclusive end via ``end_line``):
+        - ``target_class`` + (``target_method`` or ``target_function``) →
+          that method strictly inside the class.
+        - ``target_class`` alone, or ``target_class`` + ``target_attribute``
+          → the class span.
+        - ``target_function`` without an enclosing class → ``get_function``.
+        - ``target_method`` without an enclosing class → module-level
+          function name via ``get_function``.
+        - ``target_attribute`` alone → the unique module-level or
+          class-level ``ast.Assign`` / ``ast.AnnAssign`` span whose target
+          name matches; zero or multiple matches return ``(0, 0)``.
+
+        Parser absence with no target request still returns whole-file scope.
+        Never mutates content; never propagates exceptions.
+        """
+        try:
+            if existing_content is None:
+                existing_content = ""
+            lines = existing_content.splitlines()
+            _total = len(lines)
+        except Exception:
+            _total = 0
+
+        def _named(value: Any) -> bool:
+            """True when ``value`` is a non-empty stripped string."""
+            try:
+                return isinstance(value, str) and bool(value.strip())
+            except Exception:
+                return False
+
+        _has_class = _named(getattr(instruction, "target_class", None))
+        _has_method = _named(getattr(instruction, "target_method", None))
+        _has_function = _named(getattr(instruction, "target_function", None))
+        _has_attr = _named(getattr(instruction, "target_attribute", None))
+
+        _target_requested = _has_class or _has_method or _has_function or _has_attr
+
+        if not _target_requested:
+            return (0, _total)
+
+        try:
+            parser = _get_tree_sitter_parser()
+        except Exception:
+            parser = None
+
+        if parser is None:
+            return (0, 0)
+
+        target_class = instruction.target_class if _has_class else None
+        target_method = instruction.target_method if _has_method else None
+        target_function = instruction.target_function if _has_function else None
+        target_attribute = instruction.target_attribute if _has_attr else None
+
+        if _has_class:
+            target_class = target_class.strip()
+        if _has_method:
+            target_method = target_method.strip()
+        if _has_function:
+            target_function = target_function.strip()
+        if _has_attr:
+            target_attribute = target_attribute.strip()
+
+        try:
+            parse_result = parser.parse(existing_content)
+        except Exception:
+            return (0, 0)
+
+        def _span_of(info: Any) -> Optional[Tuple[int, int]]:
+            """Convert a tree-sitter info span into a clamped exclusive interval."""
+            try:
+                start = int(info.span.start_line) - 1
+                end = int(info.span.end_line)
+            except Exception:
+                return None
+            start = max(0, start)
+            end = min(_total, end)
+            if end <= start:
+                return None
+            return (start, end)
+
+        try:
+            # target_class + target_method / target_function → method inside class.
+            if _has_class and (_has_method or _has_function):
+                _method_name = target_method if _has_method else target_function
+                try:
+                    info = parse_result.get_method(target_class, _method_name)
+                except Exception:
+                    info = None
+                if info is not None:
+                    span = _span_of(info)
+                    if span is not None:
+                        return span
+                return (0, 0)
+
+            # target_class alone, or target_class + target_attribute → class span.
+            if _has_class:
+                try:
+                    info = parse_result.get_class(target_class)
+                except Exception:
+                    info = None
+                if info is not None:
+                    span = _span_of(info)
+                    if span is not None:
+                        return span
+                return (0, 0)
+
+            # target_function without class → module-level function.
+            if _has_function:
+                try:
+                    info = parse_result.get_function(target_function)
+                except Exception:
+                    info = None
+                if info is not None:
+                    span = _span_of(info)
+                    if span is not None:
+                        return span
+                return (0, 0)
+
+            # target_method without class → module-level function name.
+            if _has_method:
+                try:
+                    info = parse_result.get_function(target_method)
+                except Exception:
+                    info = None
+                if info is not None:
+                    span = _span_of(info)
+                    if span is not None:
+                        return span
+                return (0, 0)
+
+            # target_attribute alone → unique ast.Assign / ast.AnnAssign span.
+            if _has_attr:
+                _attr_spans: List[Tuple[int, int]] = []
+                try:
+                    _tree = ast.parse(existing_content)
+                    for _node in ast.walk(_tree):
+                        if isinstance(_node, ast.Assign):
+                            _matches = False
+                            for _t in _node.targets:
+                                if isinstance(_t, ast.Name) and _t.id == target_attribute:
+                                    _matches = True
+                                    break
+                            if _matches:
+                                _s = int(getattr(_node, "lineno", 1)) - 1
+                                _e = int(
+                                    getattr(
+                                        _node,
+                                        "end_lineno",
+                                        getattr(_node, "lineno", 1),
+                                    )
+                                )
+                                _attr_spans.append((_s, _e))
+                        elif isinstance(_node, ast.AnnAssign):
+                            if (
+                                isinstance(_node.target, ast.Name)
+                                and _node.target.id == target_attribute
+                            ):
+                                _s = int(getattr(_node, "lineno", 1)) - 1
+                                _e = int(
+                                    getattr(
+                                        _node,
+                                        "end_lineno",
+                                        getattr(_node, "lineno", 1),
+                                    )
+                                )
+                                _attr_spans.append((_s, _e))
+                except Exception:
+                    return (0, 0)
+
+                if len(_attr_spans) == 1:
+                    _s, _e = _attr_spans[0]
+                    _s = max(0, _s)
+                    _e = min(_total, _e)
+                    if _e > _s:
+                        return (_s, _e)
+                return (0, 0)
+
+            return (0, 0)
+        except Exception:
+            return (0, 0)
+
+    def _assess_line_hint(
+        self,
+        lines: List[str],
+        pattern: str,
+        line_number: Optional[int],
+        line_end: Optional[int] = None,
+        scope_start: Optional[int] = None,
+        scope_end: Optional[int] = None,
+    ) -> Tuple[bool, str]:
+        """Read-only line-hint verdict helper.
+
+        Wraps ``_try_pattern_at_line`` with the resolved scope and returns
+        ``(matched, reason)``. Does not modify the file, does not replace or
+        insert, does not bypass validation. On a missed hint it emits ONE
+        unified diagnostic log whose message contains exactly
+        ``line hint ignored, scoped fallback used``.
+        """
+        if line_number is None:
+            return (False, "no hint")
+        try:
+            _res = self._try_pattern_at_line(
+                lines, pattern, line_number, line_end,
+                scope_start=scope_start, scope_end=scope_end,
+            )
+            if _res is not None:
+                return (True, f"hint matched at lines {_res[0] + 1}-{_res[1]}")
+            logger.warning(
+                "line hint ignored, scoped fallback used "
+                f"(hint={line_number})"
+            )
+            return (False, "line hint ignored, scoped fallback used")
+        except Exception as e:
+            logger.warning(
+                "line hint ignored, scoped fallback used "
+                f"(hint={line_number}, error={e})"
+            )
+            return (False, "line hint ignored, scoped fallback used")
     
     
     
@@ -1064,7 +1467,20 @@ class FileModifier:
             from app.services.virtual_fs import ChangeType
             existing_content = vfs.read_file(block.file_path) or ""
 
-            if block.mode in self.DIFF_MODES:
+            # Resolve cross-language mode correction (idempotent).
+            (_effective_mode, _was_corrected, _original_mode) = _resolve_mode_for_language(block)
+
+            # Complete missing required target metadata on wrong-language-correction only.
+            block = _block_with_correction_metadata(block)
+
+            if _effective_mode in self.DIFF_MODES:
+                if _was_corrected:
+                    logger.warning(
+                        f"Mode/language correction: file={block.file_path}, "
+                        f"requested={_original_mode}, "
+                        f"family={_detect_mode_language_family(block.file_path)}, "
+                        f"applied={_effective_mode}"
+                    )
                 # CRITICAL FIX: Для .tsx и .jsx всегда принудительно используем нужный парсер.
                 _ext = Path(block.file_path).suffix.lower()
                 if _ext == '.tsx':
@@ -1079,11 +1495,16 @@ class FileModifier:
                     ext_to_lang = {
                         '.js': 'javascript',
                         '.jsx': 'jsx',
+                        '.cjs': 'javascript',
+                        '.mjs': 'javascript',
                         '.ts': 'typescript',
                         '.tsx': 'tsx',
+                        '.cts': 'typescript',
+                        '.mts': 'typescript',
                         '.go': 'go',
                         '.java': 'java',
-                    }
+                    }                    
+                    
                     language = ext_to_lang.get(ext)
         
                 if not language:
@@ -1106,13 +1527,20 @@ class FileModifier:
                         insert_before_target=block.insert_before_target,
                         replace_pattern=block.replace_pattern,
                         replace_pattern_line=block.replace_pattern_line,  # ⭐ НОВОЕ
-                        replace_pattern_line_end=block.replace_pattern_line_end,
-                        mode=block.mode,
-                )
+                            replace_pattern_line_end=block.replace_pattern_line_end,
+                            mode=_effective_mode,
+                        )
                 
                 result = self.apply_multilang_diff(existing_content, diff_instruction)        
         
                 if result.success:
+                    if _was_corrected:
+                        try:
+                            _correction_entry = f"Mode/language correction: {_original_mode} → {_effective_mode}"
+                            if _correction_entry not in (result.changes_made or []):
+                                result.changes_made.append(_correction_entry)
+                        except Exception:
+                            pass
                     change_type = ChangeType.CREATE if not existing_content else ChangeType.MODIFY
                     vfs.stage_change(block.file_path, result.new_content, change_type)
                     logger.info(f"Staged DIFF modification to {block.file_path}")
@@ -1146,15 +1574,17 @@ class FileModifier:
                     logger.info(f"Staged plain-text modification to {block.file_path}")
                 return result
 
-            non_python_extensions = {'.java', '.js', '.jsx', '.ts', '.tsx', '.go'}
+            non_python_extensions = {'.java', '.js', '.jsx', '.cjs', '.mjs', '.ts', '.tsx', '.cts', '.mts', '.go'}
             is_non_python_file = file_ext in non_python_extensions
 
             # Determine language for AI fixer
             language_map = {
                 '.java': 'java', '.js': 'javascript', '.jsx': 'jsx',
-                '.ts': 'typescript', '.tsx': 'tsx', '.go': 'go',
-                '.py': 'python',
-            }
+                '.cjs': 'javascript', '.mjs': 'javascript',
+                '.ts': 'typescript', '.tsx': 'tsx',
+                '.cts': 'typescript', '.mts': 'typescript',
+                '.go': 'go',
+            }            
             file_language = block.language or language_map.get(file_ext, 'python')
 
             # Capture the original block code ONCE — used as original_code in all AI fix attempts
@@ -1326,6 +1756,9 @@ class FileModifier:
         """
         try:
             # === STEP 1: Compute insertion_line by searching for anchor patterns ===
+
+            # Reflect any pending wrong-language correction into a completed block.
+            block = _block_with_correction_metadata(block)
             insertion_line = None
             content_lines = existing_content.splitlines()
             
@@ -1375,15 +1808,19 @@ class FileModifier:
                 INSIDE_MODES = {
                     "PATCH_METHOD", "INSERT_INTO_METHOD", "ADD_LINES", "REPLACE_IN_METHOD",
                     "MODIFY_METHOD_LINE", "INSERT_IN_FUNCTION", "PATCH_FUNCTION",
-                    "REPLACE_IN_FUNCTION", "DIFF_INSERT"
+                    "REPLACE_IN_FUNCTION", "DIFF_INSERT",
+                    "PY PATCH IN METHOD/FUNCTION", "PY REPLACE IN METHOD/FUNCTION",
                 }
                 REPLACE_MODES = {
                     "REPLACE_METHOD", "MODIFY_METHOD", "REPLACE_FUNCTION", "MODIFY_FUNCTION",
-                    "DIFF_REPLACE"
+                    "DIFF_REPLACE", "DIFF_REPLACE_TARGET",
+                    "REPLACE_CLASS",
+                    "PY REPLACE CLASS/FUNCTION", "PY_REPLACE_EXISTING",
                 }
                 INSERT_NEW_MODES = {
                     "INSERT_CLASS", "ADD_METHOD", "ADD_NEW_FUNCTION", "CREATE_FUNCTION",
-                    "INSERT_FILE", "ADD_FUNCTION", "APPEND_FILE", "APPEND"
+                    "INSERT_FILE", "ADD_FUNCTION", "APPEND_FILE", "APPEND",
+                    "PY_INSERT_NEW",
                 }
                 
                 # === STEP 5: Compute is_method_or_function_insert using mode classification ===
@@ -1420,12 +1857,85 @@ class FileModifier:
                     logger.debug(f"AI syntax fixer returned empty/failed on attempt {attempt}")
                     continue
 
+                # === DIFF contour: repair DIFF-effective blocks via the frozen non-Python path ===
+                try:
+                    _diff_effective_mode, _diff_was_corrected, _diff_original_mode = _resolve_mode_for_language(block)
+                except Exception:
+                    _diff_effective_mode = ""
+                if _diff_effective_mode in _DIFF_MODE_NAMES:
+                    try:
+                        _diff_lang = language
+                        _diff_ext = Path(block.file_path).suffix.lower()
+                        if _diff_ext == '.tsx':
+                            _diff_lang = 'tsx'
+                        elif _diff_ext == '.jsx':
+                            _diff_lang = 'jsx'
+                        elif not _diff_lang:
+                            _diff_ext_map = {
+                                '.js': 'javascript',
+                                '.jsx': 'jsx',
+                                '.cjs': 'javascript',
+                                '.mjs': 'javascript',
+                                '.ts': 'typescript',
+                                '.tsx': 'tsx',
+                                '.cts': 'typescript',
+                                '.mts': 'typescript',
+                                '.go': 'go',
+                                '.java': 'java',
+                            }
+                            
+                            _diff_lang = _diff_ext_map.get(_diff_ext)
+
+                        if _diff_lang:
+                            _diff_instruction = MultiLangDiffInstruction(
+                                file_path=block.file_path,
+                                language=_diff_lang,
+                                code=fixed_code,
+                                target_class=block.target_class,
+                                target_method=block.target_method,
+                                target_function=block.target_function,
+                                insert_after=block.insert_after,
+                                insert_before=block.insert_before,
+                                insert_after_target=block.insert_after_target,
+                                insert_before_target=block.insert_before_target,
+                                replace_pattern=block.replace_pattern,
+                                replace_pattern_line=block.replace_pattern_line,
+                                replace_pattern_line_end=block.replace_pattern_line_end,
+                                mode=_diff_effective_mode,
+                            )
+                            _diff_result = self.apply_multilang_diff(existing_content, _diff_instruction)
+                            if (
+                                _diff_result is not None
+                                and _diff_result.success
+                                and _diff_result.new_content
+                            ):
+                                _diff_valid, _ = self._validate_multilang_syntax(
+                                    _diff_result.new_content, _diff_lang
+                                )
+                                if _diff_valid:
+                                    logger.info(
+                                        f"AI syntax fix (DIFF contour) validated successfully on attempt {attempt}"
+                                    )
+                                    _diff_result.changes_made.append(
+                                        f"Fixed syntax with AI fixer (attempt {attempt})"
+                                    )
+                                    return _diff_result
+                    except Exception as _diff_err:
+                        logger.debug(
+                            f"DIFF repair contour failed for {block.file_path}: {_diff_err}"
+                        )
+                    # Never fall back to a Python ModifyInstruction for a DIFF block.
+                    continue
                 # Build a ModifyInstruction with the fixed code
+                _fixed_norm_method, _fixed_norm_class = self._normalized_grouped_targets(block)
+                _fixed_mode_key = (block.mode or "").strip().upper()
+
+                _fixed_mode_key = normalize_python_mode_name(_fixed_mode_key)
                 fixed_instruction = ModifyInstruction(
-                    mode=self.MODE_MAPPING.get(block.mode, ModifyMode.REPLACE_FILE),
+                    mode=self.MODE_MAPPING.get(_fixed_mode_key, ModifyMode.REPLACE_FILE),
                     code=fixed_code,
-                    target_class=block.target_class,
-                    target_method=block.target_method,
+                    target_class=_fixed_norm_class,
+                    target_method=_fixed_norm_method,
                     target_function=block.target_function,
                     target_attribute=block.target_attribute,
                     insert_after=block.insert_after,
@@ -1606,7 +2116,21 @@ class FileModifier:
                             scope_start=_scope_start,
                             scope_end=_scope_end,
                         )
-                    if _hint_after is not None:
+                        # === ADD: ±3 radius fallback for a missed line hint (search-only) ===
+                        if _hint_after is None:
+                            _hint_after = self._try_pattern_at_line_radius(
+                                lines, instruction.insert_after,
+                                instruction.replace_pattern_line,
+                                instruction.replace_pattern_line_end,
+                            )
+                            if _hint_after is not None:
+                                logger.info(
+                                    f"DIFF_INSERT: line hint {instruction.replace_pattern_line} "
+                                    f"missed; radius ±3 fallback matched insert_after anchor "
+                                    f"at lines {_hint_after[0] + 1}-{_hint_after[1]}"
+                                )
+                    if _hint_after is not None:                       
+                       
                         _hs_a, _he_a = _hint_after
                         result = {
                             'found': True,
@@ -1647,7 +2171,21 @@ class FileModifier:
                             scope_start=_scope_start,
                             scope_end=_scope_end,
                         )
-                    if _hint_before is not None:
+                        # === ADD: ±3 radius fallback for a missed line hint (search-only) ===
+                        if _hint_before is None:
+                            _hint_before = self._try_pattern_at_line_radius(
+                                lines, instruction.insert_before,
+                                instruction.replace_pattern_line,
+                                instruction.replace_pattern_line_end,
+                            )
+                            if _hint_before is not None:
+                                logger.info(
+                                    f"DIFF_INSERT: line hint {instruction.replace_pattern_line} "
+                                    f"missed; radius ±3 fallback matched insert_before anchor "
+                                    f"at lines {_hint_before[0] + 1}-{_hint_before[1]}"
+                                )
+                    if _hint_before is not None:                        
+                        
                         _hs_b, _he_b = _hint_before
                         result = {
                             'found': True,
@@ -1879,7 +2417,21 @@ class FileModifier:
                         scope_start=search_start,
                         scope_end=search_end,
                     )
-                    if hint_result is not None:
+                    # === ADD: ±3 radius fallback for a missed line hint (search-only) ===
+                    if hint_result is None:
+                        hint_result = self._try_pattern_at_line_radius(
+                            lines, instruction.replace_pattern,
+                            instruction.replace_pattern_line,
+                            instruction.replace_pattern_line_end,
+                        )
+                        if hint_result is not None:
+                            logger.info(
+                                f"DIFF_REPLACE: line hint {instruction.replace_pattern_line} "
+                                f"missed; radius ±3 fallback matched pattern "
+                                f"at lines {hint_result[0] + 1}-{hint_result[1]}"
+                            )
+                    if hint_result is not None:                        
+                        
                         hint_start, hint_end = hint_result
                         new_lines = instruction.code.split('\n')
                         if new_lines and new_lines[-1].strip() != "":
@@ -2555,27 +3107,63 @@ class FileModifier:
         existing_content: str,
         instruction: ModifyInstruction
     ) -> ModifyResult:
-        """
-        Вставляет код после импортов (по умолчанию) или в позицию, заданную
-        line-hint (replace_pattern_line / _end).
+        """Single fixed Python insert engine (``PY_INSERT_NEW`` / ``INSERT_INTO_FILE``).
 
-        Line-hint приоритетен и применяется, если валиден и (если задан anchor
-        text) реально совпадает через `_try_pattern_at_line`. При провале —
-        fallback на стандартную позицию после импортов.
+        A missed line hint falls back to an ordinary unique scoped anchor search.
+
+        Only ONE insert engine backs the canonical ``PY_INSERT_NEW`` name and
+        the hidden ``INSERT_INTO_FILE`` aliases; no specialised handler
+        dispatcher is invoked here.
+
+        Behaviour:
+        - Strict target bounds come from ``_python_scope_target_requested``
+          and ``_resolve_python_search_scope``. A requested-but-unresolved
+          target returns an unchanged-content insert-anchor/target failure.
+        - Target-bounded insertion is placed INSIDE the target body with body
+          indentation: a class target lands on the first line of the class
+          body (class header indent + ``self.default_indent``, derived from
+          the actual source line), a function/method target lands inside that
+          function's body with the body's indentation, and an attribute-only
+          target lands adjacent to the attribute with the attribute's own
+          indentation. Positions never precede ``scope_start`` and never
+          reach ``scope_end``.
+        - A successful result is syntax-validated: ``_validate_and_fix_syntax``
+          is followed by ``_validate_full_content`` and
+          ``_validate_structural_integrity``; an unresolved/broken result is
+          refused with ``SYNTAX_VALIDATION_FAILED`` and the original content,
+          using a message that contains ``produced invalid syntax``.
+        - Line hints (``replace_pattern_line`` / ``replace_pattern_line_end``)
+          are a PRIORITY FAST ATTEMPT with soft fallback: a valid in-scope
+          hint selects a position immediately; a wrong, missing-content,
+          out-of-range or out-of-scope hint continues into an ordinary unique
+          scoped anchor search. Exactly one unified ``line hint ignored,
+          scoped fallback used`` diagnostic is emitted via
+          ``_assess_line_hint`` for a missed hint; a missing hint is silent.
+        - Ordinary anchor search runs inside ``scope_start..scope_end`` across
+          ``insert_after``/``insert_before`` (already normalized by the
+          parser) and an optional ``replace_pattern`` used as a textual
+          anchor via ``_find_unique_anchor``, with ``_find_fuzzy_anchor`` for
+          multiline anchors. Additionally, a scope-bounded class-body
+          attribute tier resolves a bare identifier (e.g. ``email``) to the
+          unique ``name = …`` / ``name: …`` assignment line inside the
+          resolved target. Uniqueness is mandatory: zero matches refuse with
+          ``INSERT_PATTERN_NOT_FOUND``; two or more refuse with an ambiguity
+          error. Existing exact-line anchors continue to work and now land
+          inside the class body.
+        - When ``_target_requested`` is false, the existing whole-file
+          default (``_find_imports_end``), PEP8 ``\\n\\n`` framing,
+          ``lines.insert``, ``lines_added`` and messages are preserved.
         """
-        code = instruction.code
+        try:
+            from app.agents.feedback_handler import StagingErrorType
+        except Exception:
+            StagingErrorType = None  # type: ignore
+
+        code = instruction.code or ""
 
         if not existing_content.strip():
-            # Новый файл — вставляем как есть
             formatted_code = code
             return ModifyResult(
-                success=True,
-                new_content=formatted_code + '\n',
-                message="Created new file",
-                changes_changed=[],  # placeholder; overwritten below
-                changes_made=["Created new file with provided code"],
-                lines_added=len(formatted_code.splitlines()),
-            ) if False else ModifyResult(
                 success=True,
                 new_content=formatted_code + '\n',
                 message="Created new file",
@@ -2584,54 +3172,328 @@ class FileModifier:
             )
 
         lines = existing_content.splitlines(keepends=True)
+        _total = len(lines)
 
-        # Default position: after imports
-        insert_line = self._find_imports_end(lines)
+        # 1. Strict target-request status and bounds.
+        _target_requested = self._python_scope_target_requested(instruction)
+        _scope_start_i, _scope_end_i = self._resolve_python_search_scope(
+            existing_content, instruction
+        )
 
-        # Line-hint branch
-        if (
-            instruction.replace_pattern_line is not None
-            and 1 <= instruction.replace_pattern_line <= len(lines)
-        ):
-            hint_start = instruction.replace_pattern_line - 1
-            if instruction.replace_pattern_line_end is not None and 1 <= instruction.replace_pattern_line_end <= len(lines):
-                hint_end = instruction.replace_pattern_line_end
-            else:
-                hint_end = hint_start + 1
+        # 2. Requested-but-unresolved target → insert-anchor failure.
+        if _target_requested and _scope_end_i <= _scope_start_i:
+            return ModifyResult(
+                success=False,
+                new_content=existing_content,
+                message=(
+                    "PY_INSERT_NEW: requested target not found or ambiguous "
+                    "in the file — insert refused"
+                ),
+                error_type=(
+                    StagingErrorType.INSERT_PATTERN_NOT_FOUND
+                    if StagingErrorType is not None
+                    else None
+                ),
+            )
 
-            if instruction.insert_before:
-                candidate_pos = hint_start
-            else:
-                candidate_pos = hint_end
+        # 3. Target-bounded default position AND body indentation.
+        _body_start_line: Optional[int] = None
+        _body_indent: int = 0
+        _target_kind: str = "module"
 
-            anchor_text = instruction.insert_after or instruction.insert_before
-            if anchor_text:
+        if _target_requested:
+            _has_class = bool(
+                isinstance(instruction.target_class, str)
+                and instruction.target_class.strip()
+            )
+            _has_method = bool(
+                isinstance(instruction.target_method, str)
+                and instruction.target_method.strip()
+            )
+            _has_function = bool(
+                isinstance(instruction.target_function, str)
+                and instruction.target_function.strip()
+            )
+            _has_attr = bool(
+                isinstance(instruction.target_attribute, str)
+                and instruction.target_attribute.strip()
+            )
+
+            _ts_parser = _get_tree_sitter_parser()
+            _parse_result = None
+            if _ts_parser is not None:
+                try:
+                    _parse_result = _ts_parser.parse(existing_content)
+                except Exception:
+                    _parse_result = None
+
+            if _parse_result is not None:
+                try:
+                    if _has_class and (_has_method or _has_function):
+                        _m_name = (
+                            instruction.target_method
+                            or instruction.target_function
+                            or ""
+                        ).strip()
+                        _c_name = instruction.target_class.strip()
+                        _m_info = _parse_result.get_method(_c_name, _m_name)
+                        if _m_info is not None:
+                            _body_start_line = int(_m_info.span.start_line)
+                            _body_indent = int(_m_info.indent) + self.default_indent
+                            _target_kind = "function"
+                    elif _has_class and _has_attr:
+                        _c_info = _parse_result.get_class(
+                            instruction.target_class.strip()
+                        )
+                        if _c_info is not None:
+                            _body_start_line = int(_scope_end_i)
+                            if _scope_start_i < _total:
+                                _attr_src = lines[_scope_start_i]
+                                _body_indent = (
+                                    len(_attr_src) - len(_attr_src.lstrip())
+                                )
+                            _target_kind = "attribute"
+                    elif _has_class:
+                        _c_info = _parse_result.get_class(
+                            instruction.target_class.strip()
+                        )
+                        if _c_info is not None:
+                            _body_start_line = int(_c_info.span.start_line)
+                            _body_indent = int(_c_info.indent) + self.default_indent
+                            _target_kind = "class"
+                    elif _has_function:
+                        _f_info = _parse_result.get_function(
+                            instruction.target_function.strip()
+                        )
+                        if _f_info is not None:
+                            _body_start_line = int(_f_info.span.start_line)
+                            _body_indent = int(_f_info.indent) + self.default_indent
+                            _target_kind = "function"
+                    elif _has_method:
+                        _f_info = _parse_result.get_function(
+                            instruction.target_method.strip()
+                        )
+                        if _f_info is not None:
+                            _body_start_line = int(_f_info.span.start_line)
+                            _body_indent = int(_f_info.indent) + self.default_indent
+                            _target_kind = "function"
+                    elif _has_attr:
+                        _body_start_line = int(_scope_end_i)
+                        if _scope_start_i < _total:
+                            _attr_src = lines[_scope_start_i]
+                            _body_indent = (
+                                len(_attr_src) - len(_attr_src.lstrip())
+                            )
+                        _target_kind = "attribute"
+                except Exception:
+                    _body_start_line = None
+
+            # Fallback derivation if tree-sitter info could not resolve
+            if _body_start_line is None:
+                if _has_class:
+                    _body_start_line = _scope_start_i + 1
+                    if _scope_start_i < _total:
+                        _hdr = lines[_scope_start_i]
+                        _hdr_indent = len(_hdr) - len(_hdr.lstrip())
+                        _body_indent = _hdr_indent + self.default_indent
+                    _target_kind = "class"
+                else:
+                    _body_start_line = _scope_end_i
+                    if _scope_start_i < _total:
+                        _src = lines[_scope_start_i]
+                        _body_indent = len(_src) - len(_src.lstrip())
+                    _target_kind = "attribute"
+
+        # 4. Default position.
+        if _target_requested and _body_start_line is not None:
+            _default_pos = max(_scope_start_i, min(_body_start_line, _scope_end_i))
+        elif _target_requested:
+            _default_pos = max(_scope_start_i, min(_scope_start_i, _scope_end_i))
+            _body_indent = 0
+        else:
+            _default_pos = self._find_imports_end(lines)
+            _default_pos = max(0, min(_default_pos, _total))
+
+        insert_line: Optional[int] = None
+
+        # 5. Line-hint priority-fast attempt (soft: missed hints fall through).
+        _anchor_text_for_hint = (
+            instruction.insert_after
+            or instruction.insert_before
+            or instruction.replace_pattern
+        )
+        if instruction.replace_pattern_line is not None:
+            _hint_matched = False
+            if _anchor_text_for_hint:
                 _hint = self._try_pattern_at_line(
-                    lines, anchor_text,
+                    lines, _anchor_text_for_hint,
                     instruction.replace_pattern_line,
                     instruction.replace_pattern_line_end,
+                    scope_start=_scope_start_i if _target_requested else None,
+                    scope_end=_scope_end_i if _target_requested else None,
                 )
                 if _hint is not None:
-                    insert_line = candidate_pos
+                    _hs_i, _he_i = _hint
+                    insert_line = _hs_i if instruction.insert_before else _he_i
+                    _hint_matched = True
+            if not _hint_matched:
+                if _anchor_text_for_hint:
+                    self._assess_line_hint(
+                        lines, _anchor_text_for_hint,
+                        instruction.replace_pattern_line,
+                        instruction.replace_pattern_line_end,
+                        scope_start=_scope_start_i if _target_requested else None,
+                        scope_end=_scope_end_i if _target_requested else None,
+                    )
+                else:
+                    self._assess_line_hint(
+                        lines, "",
+                        instruction.replace_pattern_line,
+                        instruction.replace_pattern_line_end,
+                        scope_start=_scope_start_i if _target_requested else None,
+                        scope_end=_scope_end_i if _target_requested else None,
+                    )
+                    insert_line = _default_pos
+
+        # 6. Ordinary anchor search when hint missed or no hint exists.
+        if insert_line is None:
+            _anchor = (
+                instruction.insert_after
+                or instruction.insert_before
+                or instruction.replace_pattern
+            )
+            if _anchor:
+                _res = self._find_unique_anchor(
+                    lines, _anchor, _scope_start_i, _scope_end_i
+                )
+                if (not _res['found']) and ('\n' in _anchor):
+                    _res = self._find_fuzzy_anchor(
+                        lines, _anchor, _scope_start_i, _scope_end_i
+                    )
+                # 6b. Scope-bounded class-body attribute identifier tier
+                if (
+                    (not _res['found'])
+                    and _target_requested
+                    and _target_kind in ("class", "attribute")
+                ):
+                    _ident = _anchor.strip()
+                    if _ident and re.fullmatch(
+                        r'[A-Za-z_][A-Za-z0-9_]*', _ident
+                    ):
+                        _ident_matches: List[int] = []
+                        _upper = min(_scope_end_i, _total)
+                        for _idx in range(_scope_start_i, _upper):
+                            _plain = lines[_idx].strip()
+                            if not _plain:
+                                continue
+                            if re.match(
+                                rf'^{re.escape(_ident)}\s*[:=]', _plain
+                            ):
+                                _ident_matches.append(_idx)
+                        if len(_ident_matches) == 1:
+                            _hit = _ident_matches[0]
+                            _res = {
+                                'found': True,
+                                'unique': True,
+                                'line_number': _hit,
+                                'match_end': _hit + 1,
+                                'count': 1,
+                            }
+                        elif len(_ident_matches) > 1:
+                            _res = {
+                                'found': True,
+                                'unique': False,
+                                'line_number': -1,
+                                'match_end': -1,
+                                'count': len(_ident_matches),
+                            }
+                if _res['found'] and not _res['unique']:
+                    return ModifyResult(
+                        success=False,
+                        new_content=existing_content,
+                        message=(
+                            f"Ambiguous insert anchor: '{_anchor[:40]}' matched "
+                            f"{_res['count']} locations — insert refused"
+                        ),
+                        error_type=(
+                            StagingErrorType.AMBIGUOUS_REPLACE_PATTERN
+                            if StagingErrorType is not None
+                            else None
+                        ),
+                    )
+                if _res['found'] and _res['unique']:
+                    _line_num = _res['line_number']
+                    _match_end = _res['match_end']
+                    insert_line = _line_num if instruction.insert_before else _match_end
+                    insert_line = max(_scope_start_i, min(insert_line, _scope_end_i))
+                else:
+                    return ModifyResult(
+                        success=False,
+                        new_content=existing_content,
+                        message=(
+                            f"Insert anchor not found in target scope: "
+                            f"'{_anchor[:40]}'"
+                        ),
+                        error_type=(
+                            StagingErrorType.INSERT_PATTERN_NOT_FOUND
+                            if StagingErrorType is not None
+                            else None
+                        ),
+                    )
             else:
-                insert_line = candidate_pos
+                insert_line = _default_pos
 
-        # Use code exactly as provided
-        formatted_code = code
+        if insert_line is None:
+            insert_line = _default_pos
 
-        # Добавляем пустые строки вокруг для PEP8
-        insert_content = '\n\n' + formatted_code.strip() + '\n'
+        # 7. Strict clamping to the target bounds when a target was requested.
+        if _target_requested:
+            insert_line = max(_scope_start_i, min(insert_line, _scope_end_i))
+        else:
+            insert_line = max(0, min(insert_line, _total))
 
-        lines.insert(insert_line, insert_content)
-        new_content = ''.join(lines)
+        # 8. Framing: target-bounded indent-correct; module-level PEP8 preserved.
+        if _target_requested:
+            _normalized = self._apply_simple_reindent(
+                code, max(_body_indent, 0)
+            )
+            _insert_text = _normalized
+            if not _insert_text.endswith('\n'):
+                _insert_text += '\n'
+            lines.insert(insert_line, _insert_text)
+            new_content = ''.join(lines)
+        else:
+            formatted_code = code
+            insert_content = '\n\n' + formatted_code.strip() + '\n'
+            lines.insert(insert_line, insert_content)
+            new_content = ''.join(lines)
 
         new_content = self._validate_and_fix_syntax(new_content, mode=instruction.mode)
+
+        # 9. Client-side syntax gate — a successful result must be parseable.
+        _ok = self._validate_full_content(new_content, file_path=None)
+        _struct_ok = _ok and self._validate_structural_integrity(
+            existing_content, new_content
+        )
+        if not _ok or not _struct_ok:
+            return ModifyResult(
+                success=False,
+                new_content=existing_content,
+                message=(
+                    "PY_INSERT_NEW produced invalid syntax — insert refused"
+                ),
+                error_type=(
+                    StagingErrorType.SYNTAX_VALIDATION_FAILED
+                    if StagingErrorType is not None
+                    else None
+                ),
+            )
 
         return ModifyResult(
             success=True,
             new_content=new_content,
             message=f"Inserted code at line {insert_line + 1}",
-            changes_made=[f"Added code after imports at line {insert_line + 1}"],
+            changes_made=[f"Added code at line {insert_line + 1}"],
             lines_added=len(code.splitlines()),
         )
     
@@ -2930,6 +3792,72 @@ class FileModifier:
             lines_added=max(0, new_lines_count - old_lines_count),
             lines_removed=max(0, old_lines_count - new_lines_count),
         )
+
+    def _replace_class_function(
+        self,
+        existing_content: str,
+        instruction: ModifyInstruction,
+    ) -> ModifyResult:
+        """Replace exactly ONE whole class or whole function.
+
+        Requires EXACTLY ONE of ``target_function`` (delegates to
+        ``_replace_function``) XOR ``target_class`` (delegates to
+        ``_replace_class``). If both or neither are present, returns a safe
+        failure with unchanged content and does not modify anything.
+        """
+        has_function = bool(instruction.target_function)
+        has_class = bool(instruction.target_class)
+        if has_function == has_class:
+            try:
+                from app.agents.feedback_handler import StagingErrorType
+                _xor_err = StagingErrorType.INVALID_TARGET_SELECTION
+            except Exception:
+                _xor_err = None
+            return ModifyResult(
+                success=False,
+                new_content=existing_content,
+                message=(
+                    "PY REPLACE CLASS/FUNCTION requires exactly one of "
+                    "TARGET_FUNCTION or TARGET_CLASS"
+                ),
+                error_type=_xor_err,
+            )        
+        
+        if has_function:
+            delegated = ModifyInstruction(
+                mode=ModifyMode.REPLACE_FUNCTION,
+                code=instruction.code,
+                target_function=instruction.target_function,
+                target_class=None,
+                target_method=None,
+                target_attribute=instruction.target_attribute,
+                insert_after=instruction.insert_after,
+                insert_before=instruction.insert_before,
+                replace_pattern=instruction.replace_pattern,
+                replace_pattern_line=instruction.replace_pattern_line,
+                replace_pattern_line_end=instruction.replace_pattern_line_end,
+                preserve_imports=instruction.preserve_imports,
+                auto_format=instruction.auto_format,
+                skip_normalization=instruction.skip_normalization,
+            )
+            return self._replace_function(existing_content, delegated)
+        delegated = ModifyInstruction(
+            mode=ModifyMode.REPLACE_CLASS,
+            code=instruction.code,
+            target_class=instruction.target_class,
+            target_method=None,
+            target_function=None,
+            target_attribute=instruction.target_attribute,
+            insert_after=instruction.insert_after,
+            insert_before=instruction.insert_before,
+            replace_pattern=instruction.replace_pattern,
+            replace_pattern_line=instruction.replace_pattern_line,
+            replace_pattern_line_end=instruction.replace_pattern_line_end,
+            preserve_imports=instruction.preserve_imports,
+            auto_format=instruction.auto_format,
+            skip_normalization=instruction.skip_normalization,
+        )
+        return self._replace_class(existing_content, delegated)
     
     
     def _add_new_class(
@@ -6657,6 +7585,103 @@ class FileModifier:
             logger.debug(f"_expand_compound_block_python fallback failed: {e}")
             return match_start, match_end
 
+
+    def _try_pattern_at_line_radius(
+        self,
+        lines: List[str],
+        pattern: str,
+        line_number: int,
+        line_end: Optional[int] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        АДДИТИВНЫЙ поиск-фолбэк для промахнувшегося line-hint в DIFF-режимах.
+
+        Вызывается ТОЛЬКО когда явный хинт задан, а точная проверка
+        ``_try_pattern_at_line`` вернула None (паттерна на закреплённой
+        строке нет). Ищет паттерн в радиусе ±3 строк от указанной строки,
+        НЕ ограничиваясь областью целевой сущности
+        (TARGET_CLASS/METHOD/FUNCTION) — по требованию «искать не только
+        по сущности, где расположено».
+
+        Контракт совпадает с ``_try_pattern_at_line`` (точное построчное
+        сравнение через ``_normalize_pattern_line``, толерантное только к
+        граничным пробелам/табам/``\r\n``):
+
+        - однострочный паттерн: строка совпадения должна начинаться
+          в радиусе;
+        - многострочный паттерн: в радиусе должна начинаться ПЕРВАЯ
+          строка паттерна; остальные строки сверяются по порядку (пустые
+          строки файла пропускаются), само совпадение может выходить
+          за радиус;
+        - явный ``line_end``: весь закреплённый диапазон сдвигается на
+          каждое смещение из [-3, +3] (0 пропускается — он уже не
+          сошёлся); сдвинутый диапазон остаётся авторитарным, как и
+          раньше.
+
+        Уникальность: фолбэк срабатывает ТОЛЬКО при ровно одном
+        различном совпадении внутри окна радиуса; 0 или 2+ совпадений
+        → None, и вызывающий код продолжает свой прежний путь без
+        изменений.
+
+        Возвращает ``(match_start, match_end)`` — 0-indexed, end
+        exclusive, либо None. Чистый поиск: ничего не модифицирует и
+        не обходит валидацию — все проверки вызывающего кода остаются
+        нетронутыми.
+        """
+        if line_number is None or line_number < 1:
+            return None
+        if pattern is None or not lines:
+            return None
+
+        radius = 3
+        hint_start = line_number - 1
+        file_end = len(lines)
+
+        matches: List[Tuple[int, int]] = []
+
+        if line_end is not None:
+            # Диапазонный хинт: пробуем весь авторитарный диапазон со
+            # сдвигом ±3 (границы диапазона остаются авторитарными).
+            for offset in range(-radius, radius + 1):
+                if offset == 0:
+                    continue  # Точная проверка уже не сошлась.
+                shifted_start = line_number + offset
+                shifted_end = line_end + offset
+                if shifted_start < 1 or shifted_end > file_end:
+                    continue
+                _res = self._try_pattern_at_line(
+                    lines, pattern, shifted_start, shifted_end,
+                )
+                if _res is not None:
+                    matches.append(_res)
+        else:
+            # Хинт без явного конца: старт паттерна должен попасть в
+            # окно [hint-3, hint+3] (0-indexed), сам паттерн может быть
+            # многострочным и выходить за окно.
+            window_start = max(0, hint_start - radius)
+            window_end = min(file_end, hint_start + radius + 1)
+            for start in range(window_start, window_end):
+                if start == hint_start:
+                    continue  # Точная проверка уже не сошлась.
+                _res = self._try_pattern_at_line(
+                    lines, pattern, start + 1, None,
+                )
+                if _res is not None:
+                    matches.append(_res)
+
+        # Только различные диапазоны — детерминированный вердикт по
+        # уникальности (2+ → неоднозначно, фолбэк не срабатывает).
+        distinct: List[Tuple[int, int]] = []
+        for m in matches:
+            if m not in distinct:
+                distinct.append(m)
+
+        if len(distinct) == 1:
+            return distinct[0]
+        return None
+
+
+
     def _try_pattern_at_line(
         self,
         lines: List[str],
@@ -7394,25 +8419,40 @@ class FileModifier:
         existing_content: str,
         instruction: ModifyInstruction
     ) -> ModifyResult:
-        """
-        Заменяет глобальную переменную/константу вне классов и функций.
+        """Single fixed Python replace engine (``PY_REPLACE_EXISTING`` / ``REPLACE_GLOBAL``).
 
-        Exact-pattern branch (FINAL when proven):
-          • With a line hint, the pattern is resolved against the pinned
-            line(s) via `_try_pattern_at_line`; an explicit `line_end` is
-            authoritative. On mismatch there is NO whole-file search — a
-            REPLACE_PATTERN_NOT_FOUND staging error with unchanged content is
-            returned. The inline-substring tier stays available for a
-            genuinely single-line fragment on a correct REPLACE_PATTERN_LINE
-            (`_find_inline_span` locates the exact pattern string with only
-            boundary-whitespace tolerance — no tokenisation via `split()`).
-          • Without a hint: unique exact match via `_count_text_matches_in_scope`;
-            2+ → AMBIGUOUS_REPLACE_PATTERN with unchanged content; only after
-            zero exact matches the legacy `_find_compat_match_in_scope` runs
-            (warning + full validation gates); the Tree-sitter whole-node
-            fallback remains LAST, only when neither exact nor compat matched.
-          • A proven match is FINAL: if validation fails it returns an error
-            and never falls through to the Tree-sitter whole-node fallback.
+        Only ONE replace engine backs both the canonical
+        ``PY_REPLACE_EXISTING`` name and the hidden ``REPLACE_GLOBAL``
+        aliases; no specialised handler dispatcher (``_replace_import``,
+        ``_replace_in_class``) is invoked here.
+
+        Behaviour:
+        - Target-request status and strict bounds are resolved once. A
+          requested target with empty bounds returns unchanged content
+          classified as ``REPLACE_PATTERN_NOT_FOUND`` before any textual or
+          Tree-sitter search.
+        - A line hint is a prioritized SOFT attempt: a valid in-scope match
+          through ``_try_pattern_at_line`` remains a proven match, with
+          explicit ranges authoritative only when actually proven. A missed
+          hint continues into ordinary unique scoped search.
+        - The inline-substring tier applies only when its pinned line lies
+          wholly inside ``scope_start <= pinned_idx < scope_end``;
+          out-of-range or out-of-scope hints skip this tier so a
+          ``TARGET_CLASS`` never edits a global fragment outside the class.
+        - The no-hint / soft-fallback sequence is preserved:
+          ``_count_text_matches_in_scope`` uniqueness gate, then
+          ``_find_compat_match_in_scope``, then the legacy Tree-sitter
+          whole-node fallback. Every tier — including compat and whole-node
+          fallback — is bounded by the same scope, and the whole-node
+          fallback rejects any candidate whose ``[start_line, end_line + 1)``
+          range falls outside the strict bounds while continuing to skip
+          whole class/function definitions.
+        - A proven textual match is FINAL: an invalid-syntax result returns
+          ``SYNTAX_VALIDATION_FAILED`` and refuses whole-node fallback.
+        - Downstream checks remain unchanged: ``_validate_full_content``,
+          ``_validate_structural_integrity``, ``StagingErrorType`` values,
+          ``ModifyResult`` structure, message formats, and exception
+          recovery (including Tree-sitter / pyright integration).
         """
         from app.agents.feedback_handler import StagingErrorType
 
@@ -7427,6 +8467,7 @@ class FileModifier:
             )
 
         lines = existing_content.splitlines(keepends=True)
+        _total = len(lines)
 
         ts_parser = _get_tree_sitter_parser()
         if ts_parser is None:
@@ -7486,17 +8527,33 @@ class FileModifier:
             return (idx, idx + len(pat))
 
         try:
+            # --- Resolve target status and strict bounds ONCE. ---
+            _target_requested = self._python_scope_target_requested(instruction)
+            _scope_start, _scope_end = self._resolve_python_search_scope(
+                existing_content, instruction
+            )
+            if _target_requested and _scope_end <= _scope_start:
+                return ModifyResult(
+                    success=False,
+                    new_content=existing_content,
+                    message=(
+                        "REPLACE_PATTERN_NOT_FOUND: target scope empty or "
+                        "unresolved"
+                    ),
+                    error_type=StagingErrorType.REPLACE_PATTERN_NOT_FOUND,
+                )
+
             proven_match = False
             proven_result: Optional[ModifyResult] = None
 
-            # --- HINT PATH ---
+            # --- HINT PATH (prioritized fast attempt, soft hint). ---
             if instruction.replace_pattern_line is not None:
                 hint_result = self._try_pattern_at_line(
                     lines, replace_pattern,
                     instruction.replace_pattern_line,
                     instruction.replace_pattern_line_end,
-                    scope_start=0,
-                    scope_end=len(lines),
+                    scope_start=_scope_start,
+                    scope_end=_scope_end,
                 )
                 if hint_result is not None:
                     proven_match = True
@@ -7507,47 +8564,51 @@ class FileModifier:
                         f"using direct replacement at lines {hint_start + 1}-{hint_end}"
                     )
                 else:
-                    # Tier (b): single-line exact substring match on the pinned line
+                    # Tier (b): single-line exact substring on the PINNED line,
+                    # permitted only when the pinned line lies wholly within scope.
                     pat_lines = [ln for ln in replace_pattern.splitlines() if ln.strip()]
                     if len(pat_lines) == 1:
                         pinned_idx = instruction.replace_pattern_line - 1
-                        if 0 <= pinned_idx < len(lines):
+                        _in_scope = (
+                            _scope_start <= pinned_idx < _scope_end
+                            and 0 <= pinned_idx < _total
+                        )
+                        if _in_scope:
                             span = _find_inline_span(lines[pinned_idx], pat_lines[0])
                             if span is not None:
-                                proven_match = True
-                                proven_result = _build_inline_replacement(
+                                _prov = _build_inline_replacement(
                                     pinned_idx, span[0], span[1]
                                 )
-                                logger.info(
-                                    f"REPLACE_GLOBAL: in-line substring match at line "
-                                    f"{instruction.replace_pattern_line}"
-                                )
+                                if _prov is not None:
+                                    proven_match = True
+                                    proven_result = _prov
+                                    logger.info(
+                                        f"REPLACE_GLOBAL: in-line substring match at line "
+                                        f"{instruction.replace_pattern_line}"
+                                    )
                 if not proven_match:
-                    # Hint authoritative: never search the whole file.
-                    logger.warning(
-                        "REPLACE_GLOBAL: line hint did not match exact pattern at pinned range"
+                    # Soft hint: unified diagnostic, then ordinary scoped search.
+                    self._assess_line_hint(
+                        lines, replace_pattern,
+                        instruction.replace_pattern_line,
+                        instruction.replace_pattern_line_end,
+                        scope_start=_scope_start,
+                        scope_end=_scope_end,
                     )
-                    return ModifyResult(
-                        success=False,
-                        new_content=existing_content,
-                        message=(
-                            f"REPLACE_GLOBAL: line hint {instruction.replace_pattern_line} "
-                            f"did not match exact pattern at pinned range"
-                        ),
-                        error_type=StagingErrorType.REPLACE_PATTERN_NOT_FOUND,
-                    )
-            else:
-                # --- NO HINT: unique exact match first ---
+
+            # --- ORDINARY NO-HINT / SOFT-FALLBACK: unique scoped exact match. ---
+            if not proven_match:
                 exact_matches = self._count_text_matches_in_scope(
-                    lines, replace_pattern, 0, len(lines)
+                    lines, replace_pattern, _scope_start, _scope_end
                 )
                 if len(exact_matches) > 1:
+                    _where = "target scope" if _target_requested else "global scope"
                     return ModifyResult(
                         success=False,
                         new_content=existing_content,
                         message=(
                             f"Ambiguous replace_pattern: {len(exact_matches)} occurrences "
-                            f"found in global scope"
+                            f"found in {_where}"
                         ),
                         error_type=StagingErrorType.AMBIGUOUS_REPLACE_PATTERN,
                     )
@@ -7558,7 +8619,7 @@ class FileModifier:
                 else:
                     # Zero exact matches: legacy compat tier (warning inside).
                     compat = self._find_compat_match_in_scope(
-                        lines, replace_pattern, 0, len(lines)
+                        lines, replace_pattern, _scope_start, _scope_end
                     )
                     if compat is not None:
                         proven_match = True
@@ -7579,7 +8640,7 @@ class FileModifier:
                     message="REPLACE_GLOBAL produced invalid syntax",
                 )
 
-            # --- Legacy Tree-sitter whole-node fallback (last resort) ---
+            # --- Legacy Tree-sitter whole-node fallback (last resort, bounded). ---
             parse_result = ts_parser.parse(existing_content)
             target_node = None
             for child in parse_result.root_node.children:
@@ -7587,6 +8648,13 @@ class FileModifier:
                     continue
                 start_line = child.start_point[0]
                 end_line = child.end_point[0]
+                _cand_end_excl = end_line + 1
+                # Reject any candidate whose [start_line, end_line + 1)
+                # range is outside the strict bounds.
+                if _cand_end_excl <= _scope_start or start_line >= _scope_end:
+                    continue
+                if start_line < _scope_start or _cand_end_excl > _scope_end:
+                    continue
                 node_text = ''.join(lines[start_line:end_line + 1])
                 if replace_pattern in node_text:
                     target_node = child
@@ -7624,7 +8692,7 @@ class FileModifier:
                     success=False,
                     new_content=existing_content,
                     message="REPLACE_GLOBAL produced invalid syntax",
-                    error_type=StagingErrorType.UNKNOWN,
+                    error_type=StagingErrorType.SYNTAX_VALIDATION_FAILED,
                 )
 
             new_count = len(formatted_code.splitlines())
@@ -9185,3 +10253,488 @@ class FileModifier:
 
 
 
+
+_PY_CANONICAL_MODES_FOR_NORMALIZATION: Tuple[str, ...] = (
+    "PY_REPLACE_EXISTING",
+    "PY_INSERT_NEW",
+    "PY PATCH IN METHOD/FUNCTION",
+    "PY REPLACE IN METHOD/FUNCTION",
+    "PY REPLACE CLASS/FUNCTION",
+)
+
+
+def _python_mode_skeleton(raw: str) -> str:
+    """Build the mode skeleton: uppercase, underscores/whitespace removed, '/' preserved."""
+    try:
+        text = (raw or "").strip().upper()
+        return "".join(ch for ch in text if ch not in (" ", "\t", "\n", "\r", "_"))
+    except Exception:
+        return ""
+
+
+_PY_CANONICAL_SKELETONS: Dict[str, str] = {
+    _python_mode_skeleton(name): name
+    for name in _PY_CANONICAL_MODES_FOR_NORMALIZATION
+}
+
+
+def normalize_python_mode_name(raw: str) -> str:
+    """Normalize a Python mode name via skeleton comparison (identity for non-canonical).
+
+    Uppercases and strips the input, removes ALL underscores and whitespace (spaces,
+    tabs, newlines), collapsing repeated separators, while preserving the '/' inside
+    ``METHOD/FUNCTION`` / ``CLASS/FUNCTION``. When the resulting skeleton exactly matches
+    one of the five canonical new AI-facing Python mode names, the canonical string is
+    returned. Otherwise the uppercased, stripped input is returned unchanged — which is
+    the identity for canonical names, legacy/hidden aliases, ``DIFF_*`` names,
+    ``REPLACE_FILE``, ``REPLACE_GLOBAL`` and arbitrary unknown strings. Never raises.
+    """
+    try:
+        stripped_upper = (raw or "").strip().upper()
+    except Exception:
+        return raw
+    try:
+        skeleton = _python_mode_skeleton(stripped_upper)
+    except Exception:
+        return stripped_upper
+    canonical = _PY_CANONICAL_SKELETONS.get(skeleton)
+    if canonical is not None:
+        return canonical
+    return stripped_upper
+
+
+
+def _underscore_tolerant_python_aliases(
+    mapping: Dict[str, ModifyMode],
+) -> Dict[str, ModifyMode]:
+    """Return a copy of ``mapping`` with deterministic underscore-tolerant aliases.
+
+    For each of the five canonical new AI-facing Python mode names, deterministic
+    variant keys are generated: all ``_``→space; all space→``_`` (``/`` preserved);
+    removal of all separators; removal of only the FIRST separator; replacement of
+    only the FIRST separator by the alternative separator. New keys are inserted
+    with ``setdefault`` semantics so every existing key keeps its exact value.
+    Never raises; never mutates the input mapping.
+    """
+    try:
+        result: Dict[str, ModifyMode] = dict(mapping)
+    except Exception:
+        return dict(mapping) if mapping else {}
+    for canonical in _PY_CANONICAL_MODES_FOR_NORMALIZATION:
+        try:
+            target = mapping.get(canonical)
+        except Exception:
+            continue
+        if target is None:
+            continue
+        variants = set()
+        try:
+            variants.add(canonical.replace("_", " "))
+            variants.add(canonical.replace(" ", "_"))
+            variants.add("".join(ch for ch in canonical if ch not in (" ", "_")))
+            first_idx = None
+            for i, ch in enumerate(canonical):
+                if ch in (" ", "_"):
+                    first_idx = i
+                    break
+            if first_idx is not None:
+                variants.add(canonical[:first_idx] + canonical[first_idx + 1:])
+                if canonical[first_idx] == "_":
+                    variants.add(canonical[:first_idx] + " " + canonical[first_idx + 1:])
+                else:
+                    variants.add(canonical[:first_idx] + "_" + canonical[first_idx + 1:])
+        except Exception:
+            continue
+        for variant in variants:
+            if variant:
+                try:
+                    result.setdefault(variant, target)
+                except Exception:
+                    continue
+    return result
+
+
+
+def _detect_mode_language_family(file_path: str) -> str:
+    """Return one of "python" | "non_python" | "unknown" from the file extension.
+
+    Suffix is obtained from ``Path(file_path).suffix.lower()`` (``.py`` / ``.pyi`` →
+    ``"python"``; any other non-empty suffix → ``"non_python"``; empty suffix →
+    ``"unknown"``). The block's ``language`` field is ignored — the extension is
+    authoritative. Handles ``None``/non-string defensively. Never raises.
+    """
+    try:
+        if not isinstance(file_path, str):
+            return "unknown"
+        suffix = Path(file_path).suffix.lower()
+        if not suffix:
+            return "unknown"
+        if suffix in (".py", ".pyi"):
+            return "python"
+        return "non_python"
+    except Exception:
+        return "unknown"
+
+
+
+def _canonical_ai_facing_name_for_mode(mode: str) -> Optional[str]:
+    """Return a canonical AI-facing Python name sharing the same ``ModifyMode`` engine.
+
+    For an already-canonical ``FileModifier.AI_FACING_MODES[:8]`` name, returns that
+    name. For any other key present in ``FileModifier.MODE_MAPPING``, resolves the
+    enum value and returns the FIRST AI-facing name whose mapping value equals that
+    enum (deterministic order). When no AI-facing name shares the engine (e.g.
+    ``ModifyMode.APPEND_TO_FILE``, ``REPLACE_FUNCTION``, ``ADD_NEW_CLASS``), returns
+    ``None``. Every ``FileModifier`` reference is late-bound inside the body. Never
+    raises.
+    """
+    try:
+        if not isinstance(mode, str):
+            return None
+        target_u = mode.strip().upper()
+        fm = FileModifier
+        try:
+            ai_modes = list(getattr(fm, "AI_FACING_MODES", ()) or ())
+        except Exception:
+            ai_modes = []
+        python_ai = ai_modes[:8]
+        if not python_ai:
+            python_ai = [
+                "REPLACE_FILE",
+                "REPLACE_METHOD",
+                "INSERT_INTO_CLASS",
+                "PY REPLACE CLASS/FUNCTION",
+                "PY PATCH IN METHOD/FUNCTION",
+                "PY REPLACE IN METHOD/FUNCTION",
+                "PY_REPLACE_EXISTING",
+                "PY_INSERT_NEW",
+            ]
+        if target_u in python_ai:
+            return target_u
+        try:
+            mapping = getattr(fm, "MODE_MAPPING", {}) or {}
+        except Exception:
+            return None
+        enum_val = mapping.get(target_u)
+        if enum_val is None:
+            enum_val = mapping.get(mode)
+        if enum_val is None:
+            return None
+        for name in python_ai:
+            try:
+                if mapping.get(name) == enum_val:
+                    return name
+            except Exception:
+                continue
+        return None
+    except Exception:
+        return None
+
+
+
+MODE_LANGUAGE_ANALOGUES: Dict[str, str] = {
+    "PY REPLACE CLASS/FUNCTION": "DIFF_REPLACE_TARGET",
+    "PY REPLACE IN METHOD/FUNCTION": "DIFF_REPLACE",
+    "PY PATCH IN METHOD/FUNCTION": "DIFF_INSERT",
+    "PY_REPLACE_EXISTING": "DIFF_REPLACE",
+    "PY_INSERT_NEW": "DIFF_INSERT",
+    "INSERT_INTO_CLASS": "DIFF_INSERT_TARGET",
+    "REPLACE_METHOD": "DIFF_REPLACE_TARGET",
+    "REPLACE_CLASS": "DIFF_REPLACE_TARGET",
+    "REPLACE_FUNCTION": "DIFF_REPLACE_TARGET",
+    "REPLACE CLASS/FUNCTION": "DIFF_REPLACE_TARGET",
+    "REPLACE IN METHOD/FUNCTION": "DIFF_REPLACE",
+    "PATCH IN METHOD/FUNCTION": "DIFF_INSERT",
+    "DIFF_REPLACE": "PY_REPLACE_EXISTING",
+    "DIFF_INSERT": "PY_INSERT_NEW",
+    "DIFF_REPLACE_TARGET": "PY REPLACE CLASS/FUNCTION",
+    "DIFF_INSERT_TARGET": "INSERT_INTO_CLASS",
+}
+
+_DIFF_MODE_NAMES: frozenset = frozenset({
+    "DIFF_INSERT",
+    "DIFF_REPLACE",
+    "DIFF_REPLACE_TARGET",
+    "DIFF_INSERT_TARGET",
+})
+
+
+
+def _resolve_mode_for_language(block) -> Tuple[str, bool, Optional[str]]:
+    """Return ``(effective_mode, was_corrected, original_mode | None)``.
+
+    Decision contract:
+    1. Unknown file family -> no correction.
+    2. ``normalize_python_mode_name(block.mode)`` is used for dispatching.
+    3. ``REPLACE_FILE`` is language-neutral (no correction).
+    4. DIFF family on a Python file -> analogue via ``MODE_LANGUAGE_ANALOGUES``.
+    5. Python mode on a non-Python file -> analogue resolved via the shared
+       ``resolve_python_mode_diff_analogue`` helper; missing analogue -> no
+       correction (leaves the standard refusal intact).
+    6. A mode in neither ``MODE_MAPPING`` nor ``_DIFF_MODE_NAMES`` -> no correction.
+    7. Already-matching pairs -> no correction.
+
+    Only the mode STRING is corrected; ``block`` is never mutated. Idempotent: a
+    second call with an already-corrected ``effective_mode`` yields no correction.
+    Never logs, never raises.
+    """
+    try:
+        requested = getattr(block, "mode", "") or ""
+        file_path = getattr(block, "file_path", "") or ""
+        family = _detect_mode_language_family(file_path)
+        if family == "unknown":
+            return (requested, False, None)
+        mode_u = normalize_python_mode_name(requested)
+        if mode_u == "REPLACE_FILE":
+            return (requested, False, None)
+        if mode_u in _DIFF_MODE_NAMES and family == "python":
+            analogue = MODE_LANGUAGE_ANALOGUES.get(mode_u)
+            if analogue:
+                return (analogue, True, mode_u)
+            return (requested, False, None)
+        if family == "non_python":
+            try:
+                fm = FileModifier
+                mapping = getattr(fm, "MODE_MAPPING", {}) or {}
+            except Exception:
+                mapping = {}
+            if mode_u in mapping:
+                analogue = resolve_python_mode_diff_analogue(mode_u)
+                if analogue:
+                    return (analogue, True, mode_u)
+            return (requested, False, None)
+        return (requested, False, None)
+    except Exception:
+        return (getattr(block, "mode", "") or "", False, None)
+
+
+
+def resolve_python_mode_diff_analogue(mode: str) -> Optional[str]:
+    """Return the unambiguous non-Python DIFF analogue for a Python-family mode.
+
+    Pure, non-logging, non-raising shared source of truth consumed both by
+    ``_resolve_mode_for_language`` (this module) and
+    ``_staging_feedback_is_diff_family`` (``app/agents/feedback_handler.py``).
+
+    Behavioural contract:
+    - Normalizes ``mode`` via ``normalize_python_mode_name`` and keeps the
+      plain uppercased/stripped form.
+    - Returns ``None`` for ``None``/non-string input, unknown strings, the
+      language-neutral ``REPLACE_FILE`` / ``CREATE_FILE`` names, and any
+      ``DIFF_*`` name.
+    - Resolution uses only existing ``MODE_LANGUAGE_ANALOGUES`` entries:
+      1. a direct entry for the normalized or raw-uppercased requested mode
+         whose value is a ``DIFF_*`` name;
+      2. otherwise, for a requested mode that is a key of
+         ``FileModifier.MODE_MAPPING``, the first mapping key sharing the
+         same ``ModifyMode`` enum value that has a DIFF-valued table entry
+         (deterministic: mapping insertion order);
+      3. otherwise, ``_canonical_ai_facing_name_for_mode`` followed by a
+         DIFF-valued table lookup.
+    - A returned value is always a member of ``_DIFF_MODE_NAMES``.
+    - Never mutates ``MODE_MAPPING`` and never raises.
+    """
+    try:
+        if not isinstance(mode, str) or not mode.strip():
+            return None
+
+        try:
+            normalized = normalize_python_mode_name(mode)
+        except Exception:
+            normalized = mode.strip().upper()
+        raw_upper = mode.strip().upper()
+
+        if normalized in ("REPLACE_FILE", "CREATE_FILE") or raw_upper in (
+            "REPLACE_FILE",
+            "CREATE_FILE",
+        ):
+            return None
+
+        if normalized in _DIFF_MODE_NAMES or raw_upper in _DIFF_MODE_NAMES:
+            return None
+
+        def _diff_value(value: Any) -> Optional[str]:
+            """Return ``value`` if it is a DIFF name, else ``None``."""
+            if isinstance(value, str) and value in _DIFF_MODE_NAMES:
+                return value
+            return None
+
+        # 1. Direct table lookup for the normalized / raw-uppercased mode.
+        for candidate in (normalized, raw_upper):
+            if not candidate:
+                continue
+            direct = _diff_value(MODE_LANGUAGE_ANALOGUES.get(candidate))
+            if direct is not None:
+                return direct
+
+        # 2. Same-engine mapping key with a DIFF-valued table entry.
+        try:
+            mapping = getattr(FileModifier, "MODE_MAPPING", {}) or {}
+        except Exception:
+            mapping = {}
+        target_enum = mapping.get(normalized)
+        if target_enum is None:
+            target_enum = mapping.get(raw_upper)
+        if target_enum is not None:
+            for key, enum_value in mapping.items():
+                if enum_value != target_enum:
+                    continue
+                analogue = _diff_value(MODE_LANGUAGE_ANALOGUES.get(key))
+                if analogue is not None:
+                    return analogue
+
+        # 3. Canonical AI-facing name lookup.
+        try:
+            canonical = _canonical_ai_facing_name_for_mode(normalized)
+        except Exception:
+            canonical = None
+        if canonical:
+            analogue = _diff_value(MODE_LANGUAGE_ANALOGUES.get(canonical))
+            if analogue is not None:
+                return analogue
+
+        return None
+    except Exception:
+        return None
+
+
+
+def _block_with_correction_metadata(block) -> ParsedCodeBlock:
+    """Complete missing required target metadata after a wrong-language correction.
+
+    Narrowly-scoped, additive completion of missing required target metadata
+    that is performed only when ``_resolve_mode_for_language`` produced an
+    explicit cross-family correction. Never renames, deletes or overwrites
+    existing fields and never mutates the input object.
+
+    Contract:
+    - Internally calls ``_resolve_mode_for_language(block)``. When
+      ``was_corrected`` is False, returns the exact same ``block`` object.
+    - When an explicit correction occurred AND the effective mode is
+      ``DIFF_INSERT_TARGET`` on a ``non_python`` family file AND both
+      ``insert_after_target`` and ``insert_before_target`` are empty: derive
+      a non-empty trimmed entity name from the first populated of
+      ``target_method``, ``target_function``, ``target_class``,
+      ``insert_after``, ``insert_before`` and supply it as
+      ``insert_after_target``.
+    - When an explicit correction occurred AND the effective mode is
+      ``INSERT_INTO_CLASS`` on a ``python`` family file AND ``target_class``
+      is empty: derive a non-empty trimmed name from the first populated of
+      ``insert_after_target``, ``insert_before_target``, ``target_method``,
+      ``target_function`` and supply it as ``target_class``.
+    - For every other effective mode: no completion, return the original
+      object.
+    - When completion is required, produce a new ``ParsedCodeBlock`` from the
+      original ``to_dict()`` mapping plus only the derived field(s); all
+      other attributes remain identical to the original. The original object
+      is untouched.
+    - On any exception or when no source name is derivable: return the
+      original ``block`` unchanged.
+    """
+    try:
+        effective_mode, was_corrected, _original_mode = _resolve_mode_for_language(block)
+        if not was_corrected:
+            return block
+
+        file_path = getattr(block, "file_path", "") or ""
+        family = _detect_mode_language_family(file_path)
+
+        def _trimmed(value: Any) -> str:
+            """Return ``value`` as a trimmed non-empty string or ``''``."""
+            if isinstance(value, str):
+                return value.strip()
+            return ""
+
+        def _first_name(*candidates: Any) -> str:
+            """Return the first non-empty trimmed candidate or ``''``."""
+            for candidate in candidates:
+                cleaned = _trimmed(candidate)
+                if cleaned:
+                    return cleaned
+            return ""
+
+        def _extract_entity_name(anchor_text: str) -> Tuple[Optional[str], Optional[str]]:
+            """Extract (kind, name) from a text anchor like 'class Alpha:' or 'def foo():'.
+            Returns ('class'|'function', name) or (None, None)."""
+            if not anchor_text:
+                return None, None
+            _fl = anchor_text.split('\n')[0].strip()
+            _cm = re.match(r'^class\s+(\w+)', _fl)
+            if _cm:
+                return 'class', _cm.group(1)
+            _fm = re.match(r'^(?:async\s+)?def\s+(\w+)', _fl)
+            if _fm:
+                return 'function', _fm.group(1)
+            return None, None
+
+        updates: Dict[str, Any] = {}
+        
+        if effective_mode == "DIFF_INSERT_TARGET" and family == "non_python":
+            if not _trimmed(getattr(block, "insert_after_target", None)) and not _trimmed(
+                getattr(block, "insert_before_target", None)
+            ):
+                derived = _first_name(
+                    getattr(block, "target_method", None),
+                    getattr(block, "target_function", None),
+                    getattr(block, "target_class", None),
+                    getattr(block, "insert_after", None),
+                    getattr(block, "insert_before", None),
+                )
+                if derived:
+                    updates["insert_after_target"] = derived
+        elif effective_mode == "INSERT_INTO_CLASS" and family == "python":
+            if not _trimmed(getattr(block, "target_class", None)):
+                derived = _first_name(
+                    getattr(block, "insert_after_target", None),
+                    getattr(block, "insert_before_target", None),
+                    getattr(block, "target_method", None),
+                    getattr(block, "target_function", None),
+                )
+                # Q2-FIX: fallback — извлекаем имя класса из текстового якоря
+                if not derived:
+                    _anch = (
+                        _trimmed(getattr(block, "insert_after", None))
+                        or _trimmed(getattr(block, "insert_before", None))
+                    )
+                    _kind, _name = _extract_entity_name(_anch)
+                    if _kind == 'class' and _name:
+                        derived = _name
+                if derived:
+                    updates["target_class"] = derived
+        elif effective_mode == "PY_INSERT_NEW" and family == "python":
+            # Q1-FIX: выводим целевую область из якоря, чтобы
+            # _insert_into_file использовал target-bounded ветку
+            # (сохраняет отступы вместо .strip())
+            if (
+                not _trimmed(getattr(block, "target_class", None))
+                and not _trimmed(getattr(block, "target_function", None))
+                and not _trimmed(getattr(block, "target_method", None))
+                and not _trimmed(getattr(block, "target_attribute", None))
+            ):
+                _anch = (
+                    _trimmed(getattr(block, "insert_after", None))
+                    or _trimmed(getattr(block, "insert_before", None))
+                )
+                _kind, _name = _extract_entity_name(_anch)
+                if _kind == 'class' and _name:
+                    updates["target_class"] = _name
+                elif _kind == 'function' and _name:
+                    updates["target_function"] = _name
+        if not updates:
+            return block
+
+        try:
+            data = block.to_dict()
+        except Exception:
+            return block
+        for key, value in updates.items():
+            data[key] = value
+        try:
+            return ParsedCodeBlock(**data)
+        except Exception:
+            return block
+    except Exception:
+        return block
+
+
+FileModifier.MODE_MAPPING.update(_underscore_tolerant_python_aliases(FileModifier.MODE_MAPPING))

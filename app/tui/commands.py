@@ -7,7 +7,7 @@ ACTION_SWITCH_TAB, ACTION_MENU или ACTION_QUIT.
 """
 
 from __future__ import annotations
-from .dialogs import push_modal
+# dialogs-зависимости импортируются локально в handle_command / _handle_restore
 
 import logging
 from typing import TYPE_CHECKING, Optional
@@ -604,6 +604,7 @@ def _status_text(ws: "WorkspacePane") -> str:
 async def _handle_restore(ws: "WorkspacePane", args: str) -> None:
     """Восстановление из бэкапа: с ID из аргумента или через валидируемый диалог."""
     from .dialogs import RestoreDialog
+    from .dialogs import push_modal
     from .pipeline_bridge import run_blocking
 
     bm = ws.bridge.pipeline.backup_manager
@@ -630,6 +631,10 @@ async def _handle_restore(ws: "WorkspacePane", args: str) -> None:
     for path, success in list(results.items())[:20]:
         lines.append(f"  {'✓' if success else '✗'} {path}")
     _write(ws, "\n".join(lines), markup=False)
+
+
+
+
 
 
 async def _handle_changes(ws: "WorkspacePane", args: str) -> None:

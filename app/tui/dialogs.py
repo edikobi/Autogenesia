@@ -46,6 +46,10 @@ DEFAULT_TESTER = "__default_tester__"
 
 _PROVIDERS = ["openrouter", "routerai", "deepseek", "glm", "opencode_go", "qwencloud"]
 
+#: Single source of truth for key hints, shared by every PromptDialog.
+DEFAULT_NAVIGATION_HINT = "↑/↓ — выбор · Enter — подтвердить · Esc — отмена"
+CONFIRM_NAVIGATION_HINT = "Enter или кнопка — ответить · Esc — Нет"
+
 _DIALOG_CSS = """
 PromptDialog, ConfirmDialog, ModelSelectDialog, GeneratorModelSelectDialog,
 TesterModelDialog, ThreadSelectDialog, TextInputDialog, RestoreDialog,
@@ -87,6 +91,7 @@ Button.-primary:focus {
     color: #FFFFFF;
     text-style: bold;
 }
+#dialog-hint { color: $text-muted; margin-bottom: 1; }
 """
 
 
@@ -166,6 +171,7 @@ class PromptDialog(ModalScreen):
     #dialog-box { width: 70%; max-width: 92; height: auto; max-height: 85%;
                   border: thick $border; background: $surface; padding: 1 2; }
     #dialog-label { margin-bottom: 1; }
+    #dialog-text { margin-bottom: 1; max-height: 16; overflow-y: auto; }
     #dialog-buttons { height: auto; margin-top: 1; align-horizontal: right; }
     #dialog-buttons Button { margin-left: 1; }
     OptionList { height: auto; max-height: 14; }
@@ -182,6 +188,7 @@ class PromptDialog(ModalScreen):
         free_input: bool = False,
         default: Optional[str] = None,
         multiline: bool = False,
+        hint: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.dialog_title = title or "Выбор"
@@ -190,12 +197,15 @@ class PromptDialog(ModalScreen):
         self.free_input = bool(free_input) or not self.choices
         self.default = default
         self.multiline = multiline
+        self.hint = hint
         self.future: asyncio.Future = asyncio.get_running_loop().create_future()
 
     def compose(self) -> ComposeResult:
-        """Компоновать диалог: заголовок, текст, ввод/выбор, кнопки."""
+        """Компоновать диалог: заголовок, пояснительный текст, ввод/выбор, подсказка, кнопки."""
         with Vertical(id="dialog-box"):
             yield Label(self.dialog_title, id="dialog-label")
+            if self.dialog_text and self.dialog_text.strip():
+                yield Static(self.dialog_text, id="dialog-text")
             if self.free_input:
                 if self.multiline:
                     yield TextArea(self.default or "", id="dialog-area")
@@ -205,9 +215,30 @@ class PromptDialog(ModalScreen):
                 yield OptionList(
                     *[Option(c, id=str(i)) for i, c in enumerate(self.choices)], id="dialog-options"
                 )
+            yield Static(self.hint or DEFAULT_NAVIGATION_HINT, id="dialog-hint")
             with Horizontal(id="dialog-buttons"):
                 yield Button("[ OK ]", variant="primary", id="ok-btn")
                 yield Button("[ Отмена ]", id="cancel-btn")
+
+    def on_mount(self) -> None:
+        """Pre-highlight the configured default in the choices list.
+
+        Info 2: dialogs opened with ``default="stdio"`` (etc.) must show the
+        configured value as the preselected entry. The entire body is wrapped
+        so a missing widget or any Textual API difference never breaks dialog
+        mounting. No other widget state is touched.
+        """
+        try:
+            if self.free_input:
+                return
+            if not isinstance(self.default, str) or not self.default:
+                return
+            if self.default not in self.choices:
+                return
+            ol = self.query_one("#dialog-options", OptionList)
+            ol.highlighted = self.choices.index(self.default)
+        except Exception:
+            pass
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """Выбор опции → завершить диалог значением."""
@@ -285,9 +316,10 @@ class ConfirmDialog(ModalScreen):
         self.future: asyncio.Future = asyncio.get_running_loop().create_future()
 
     def compose(self) -> ComposeResult:
-        """Компоновать вопрос и кнопки Да/Нет."""
+        """Компоновать question, hint навигации и кнопки Да/Нет."""
         with Vertical(id="dialog-box"):
             yield Label(self.dialog_text, id="dialog-label")
+            yield Static(CONFIRM_NAVIGATION_HINT, id="dialog-hint")
             with Horizontal(id="dialog-buttons"):
                 yield Button("[ ✅ Да ]", variant="primary", id="yes-btn")
                 yield Button("[ ❌ Нет ]", id="no-btn")
@@ -314,15 +346,17 @@ async def tui_prompt(
     free_input: bool = False,
     title: str = "Выбор",
     multiline: bool = False,
+    hint: Optional[str] = None,
 ) -> Optional[str]:
     """Модальный ввод/выбор через push_modal; None = отмена."""
     return await push_modal(
         app,
         lambda: PromptDialog(
             title=title, text=text, choices=choices, free_input=free_input,
-            default=default, multiline=multiline,
+            default=default, multiline=multiline, hint=hint,
         ),
     )
+
 
 
 
@@ -1204,7 +1238,7 @@ class ProvidersDialog(ModalScreen):
         with Vertical(id="dialog-box"):
             yield Label("🔑 Настройки провайдеров API — выберите провайдера:", id="dialog-label")
             yield OptionList(
-                *[Option(self._describe(p), id=p) for p in _PROVIDERS], id="provider-options"
+                *[Option(self._describe(p), id=p) for p in all_provider_names()], id="provider-options"
             )
             with Horizontal(id="dialog-buttons"):
                 yield Button("[ Закрыть ]", id="cancel-btn")
@@ -1491,4 +1525,26 @@ async def push_modal(app, screen_factory) -> Any:
             resolve_modal(screen, None)
         return None
 
+
+
+def all_provider_names() -> List[str]:
+    """Stable, deduplicated provider catalogue for menus and dialogs.
+
+    Delegates to ``config.provider_models.list_all_provider_names`` using the
+    configured providers (built-ins, configured, custom overlay — in that
+    order). Never raises; falls back to ``list(_PROVIDERS)`` when ``cfg`` is
+    None or the helper is unavailable.
+    """
+    _fallback = list(_PROVIDERS)
+    if cfg is None:
+        return _fallback
+    try:
+        from config import provider_models as _pm
+        configured = cfg.get_all_configured_providers()
+        names = _pm.list_all_provider_names(configured)
+        if names:
+            return names
+    except Exception:
+        pass
+    return _fallback
 

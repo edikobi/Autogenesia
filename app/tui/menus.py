@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 # from rich.text import Text
 from textual.app import ComposeResult
@@ -30,6 +30,7 @@ from .dialogs import (
     ModelSelectDialog,
     PrefilterSettingsDialog,
     ProvidersDialog,
+    all_provider_names,
     provider_for_model,
     push_modal,
     resolve_modal,
@@ -65,6 +66,8 @@ _MENU_CSS = """
         margin-top: 0;
     }
     #provider-status { margin-bottom: 1; }
+    #mcp-nav-hint { color: $text-muted; }
+    #mcp-last-result { color: $text-muted; margin-bottom: 1; }
 """
 
 
@@ -81,7 +84,7 @@ def _provider_status_lines() -> List[str]:
         keys = cfg.get_provider_keys()
     except Exception:
         keys = {}
-    for provider in _PROVIDERS:
+    for provider in all_provider_names():
         api_key = keys.get(provider, {}).get("api_key", "")
         if not api_key:
             status = "❌ отсутствует"
@@ -96,6 +99,7 @@ def _provider_status_lines() -> List[str]:
     effort = keys.get("reasoning_effort", "high")
     lines.append(f"  Текущий reasoning_effort: {effort}")
     return lines
+
 
 
 class MainMenuScreen(ModalScreen):
@@ -197,17 +201,48 @@ class ProviderMenuScreen(ModalScreen):
         self.future: asyncio.Future = asyncio.get_running_loop().create_future()
 
     def compose(self) -> ComposeResult:
-        """Статус-заголовок + список действий."""
+        """Статус-заголовок с нумерованным списком провайдеров + меню."""
+        _names = all_provider_names()
+        _status_map = {}
+        try:
+            _keys = cfg.get_provider_keys()
+        except Exception:
+            _keys = {}
+        _lines: List[str] = []
+        _numbered: List[str] = []
+        for _idx, _prov in enumerate(_names, 1):
+            _api = _keys.get(_prov, {}).get("api_key", "") if isinstance(_keys.get(_prov), dict) else ""
+            if not _api:
+                _st = "❌ отсутствует"
+            else:
+                _masked = _mask_key(_api)
+                try:
+                    _disabled = cfg.is_provider_disabled(_prov)
+                except Exception:
+                    _disabled = False
+                _st = f"🚫 отключён ({_masked})" if _disabled else f"✅ активен ({_masked})"
+            _status_map[_prov] = _st
+            _numbered.append(f"  [{_idx}] {_prov} — {_st}")
         header = "\n".join(_provider_status_lines())
+        hint = (
+            "Чтобы добавить модель в существующий провайдер, выберите "
+            "[6] Модели провайдера, затем выберите провайдера из списка выше, затем add"
+        )
         with Vertical(id="menu-box"):
             yield Label("🔑 Настройки провайдеров API", id="menu-title")
             yield Static(header, id="provider-status")
+            yield Static("Доступные провайдеры:\n" + "\n".join(_numbered), id="provider-numbered")
+            yield Static(hint, id="provider-hint")
             yield OptionList(
                 Option("[1] Настроить API ключ провайдера", id="1"),
                 Option("[2] Изменить reasoning_effort", id="2"),
                 Option("[3] Отключить/включить провайдер", id="3"),
                 Option("[4] Проверить действительность ключей", id="4"),
                 Option("[5] Выбрать провайдер для фоновых ИИ-агентов", id="5"),
+                Option("[6] Модели провайдера (добавить/удалить)", id="6"),
+                Option("[7] Роли агентов", id="7"),
+                Option("[8] Добавить провайдера", id="8"),
+                Option("[9] Удалить провайдера", id="9"),
                 Option("[0] Назад", id="0"),
                 id="provider-options",
             )
@@ -750,6 +785,310 @@ async def show_provider_settings(app) -> None:
                     app.notify(f"Провайдер для агентов: {lowered.upper()}", severity="information")
             continue
 
+        if choice == "6":
+            try:
+                from config.provider_models import (
+                    get_provider_models as _gpm,
+                    add_user_model as _aum,
+                    remove_user_model as _rum,
+                    get_provider_model_details as _gpd,
+                )
+            except Exception as exc:
+                app.notify(f"CRUD моделей недоступен: {exc}", severity="error")
+                continue
+            provider = await tui_prompt(
+                app,
+                "Провайдер для управления моделями:",
+                choices=all_provider_names(),
+                title="🧩 Модели провайдера",
+            )
+            if not provider:
+                continue
+
+            try:
+                _details = await asyncio.to_thread(_gpd, provider)
+            except Exception:
+                _details = []
+
+            _listing_lines = [
+                f"{_d.get('id')} — {_d.get('name')} "
+                f"[{_d.get('origin')}] "
+                f"{','.join(_d.get('roles') or []) or '—'}"
+                for _d in _details
+            ]
+            _listing_text = "\n".join(_listing_lines) or "(нет моделей)"
+            _total = len(_details)
+
+            await tui_prompt(
+                app,
+                text=_listing_text,
+                choices=_listing_lines or ["(нет моделей)"],
+                title=f"🧩 {provider}: модели ({_total})",
+            )
+
+            action = await tui_prompt(
+                app,
+                f"[{provider}] Действие: add — добавить, remove — удалить:",
+                choices=["add — добавить модель", "remove — удалить модель"],
+                title=f"🧩 {provider}: модели",
+            )
+            if not action:
+                continue
+            _existing_ids = {_d.get("id") for _d in _details}
+            if action.startswith("add"):
+                model_id = await tui_prompt(
+                    app,
+                    "[{p}] ID модели (латиница). Существующие: {ids}".format(
+                        p=provider,
+                        ids=", ".join(_existing_ids) or "—",
+                    ),
+                    free_input=True,
+                    title=f"🧩 {provider}: добавить модель",
+                )
+                if not model_id or not model_id.strip():
+                    continue
+                _mid = model_id.strip()
+                if _mid in _existing_ids:
+                    if not await tui_confirm(
+                        app,
+                        "Модель уже есть. Обновить имя/описание?",
+                        default=False,
+                    ):
+                        app.notify("Добавление отменено", severity="information")
+                        continue
+                display = await tui_prompt(
+                    app,
+                    f"[{provider}] Отображаемое имя:",
+                    free_input=True,
+                    default=_mid,
+                    title=f"🧩 {provider}: добавить модель",
+                )
+                desc = await tui_prompt(
+                    app,
+                    f"[{provider}] Описание:",
+                    free_input=True,
+                    default="",
+                    title=f"🧩 {provider}: добавить модель",
+                )
+                orch_flag = await tui_confirm(
+                    app, f"[{provider}] Доступна роли Orchestrator?", default=True
+                )
+                gen_flag = await tui_confirm(
+                    app, f"[{provider}] Доступна роли Generator?", default=False
+                )
+                roles = {}
+                if orch_flag:
+                    roles["orchestrator"] = [_mid]
+                if gen_flag:
+                    roles["generator"] = [_mid]
+                ok = await asyncio.to_thread(
+                    _aum, provider, _mid, display or _mid, desc or "", roles or None
+                )
+                if ok:
+                    try:
+                        _new_details = await asyncio.to_thread(_gpd, provider)
+                        _n = len(_new_details)
+                    except Exception:
+                        _n = _total
+                    _msg_added = (
+                        f"[{provider}] Модель {_mid} добавлена к существующим, "
+                        f"всего: {_n}"
+                    )
+                    app.notify(_msg_added, severity="information")
+                    try:
+                        _ws = getattr(app, "active_workspace", None)
+                        if _ws is not None:
+                            _ws.write_line(_msg_added, markup=False)
+                    except Exception:
+                        pass
+                else:
+                    app.notify("Не удалось добавить модель", severity="error")
+            else:
+                models = await asyncio.to_thread(_gpm, provider)
+                if not models:
+                    app.notify(f"Нет моделей для {provider}", severity="warning")
+                    continue
+                labels = [f"{m[0]} — {m[1]}" for m in models]
+                mapping = {lbl: m[0] for lbl, m in zip(labels, models)}
+                selected = await tui_prompt(
+                    app,
+                    f"[{provider}] Модель для удаления:",
+                    choices=labels,
+                    title=f"🧩 {provider}: удалить модель",
+                )
+                target = mapping.get(selected or "")
+                if not target:
+                    continue
+                if await tui_confirm(
+                    app,
+                    f"Удалить модель {target} у провайдера {provider}?",
+                    default=False,
+                ):
+                    ok = await asyncio.to_thread(_rum, provider, target)
+                    if ok:
+                        try:
+                            _new_details = await asyncio.to_thread(_gpd, provider)
+                            _n = len(_new_details)
+                        except Exception:
+                            _n = _total
+                        app.notify(
+                            f"[{provider}] Модель {target} удалена (всего: {_n})",
+                            severity="information",
+                        )
+                        try:
+                            _ws = getattr(app, "active_workspace", None)
+                            if _ws is not None:
+                                _ws.write_line(
+                                    f"[{provider}] Модель {target} удалена (всего: {_n})",
+                                    markup=False,
+                                )
+                        except Exception:
+                            pass
+                    else:
+                        app.notify("Не удалось удалить модель", severity="error")
+            continue
+
+        if choice == "7":
+            try:
+                from config.intermediate_agent_models import (
+                    list_configurable_roles as _lcr,
+                    ROLE_LABELS as _RL,
+                )
+                from config.provider_models import (
+                    set_role_override as _sro,
+                    clear_role_override as _cro,
+                    set_role_models as _srm,
+                    get_role_override as _gro,
+                    get_provider_models as _gpm7,
+                )
+            except Exception as exc:
+                app.notify(f"Управление ролями недоступно: {exc}", severity="error")
+                continue
+            _roles = list(_lcr())
+            _role_labels = [f"{r} — {_RL.get(r, r)}" for r in _roles]
+            _role_pick = await tui_prompt(
+                app, "Роль для настройки:", choices=_role_labels, title="🎯 Роли агентов"
+            )
+            if not _role_pick:
+                continue
+            try:
+                agent_name = _roles[_role_labels.index(_role_pick)]
+            except (ValueError, IndexError):
+                continue
+            _cur = await asyncio.to_thread(_gro, agent_name)
+            _cur_str = f"{_cur.get('provider')}/{_cur.get('model')}" if _cur else "авто"
+            _action = await tui_prompt(
+                app,
+                f"Роль `{agent_name}` (текущая: {_cur_str}). Действие:",
+                choices=[
+                    "set — задать модель",
+                    "reset — Авто/сброс (clear_role_override)",
+                    "full — Полная замена списка роли (expert, set_role_models)",
+                ],
+                title="🎯 Роли агентов",
+            )
+            if not _action:
+                continue
+            if _action.startswith("reset"):
+                ok = await asyncio.to_thread(_cro, agent_name)
+                app.notify(
+                    f"Роль {agent_name}: сброшено на авто" if ok else "Не удалось сбросить роль",
+                    severity="information" if ok else "error",
+                )
+                continue
+            providers_avail = list(cfg.get_available_providers())
+            if not providers_avail:
+                app.notify("Нет доступных провайдеров", severity="warning")
+                continue
+            provider = await tui_prompt(
+                app, "Провайдер:", choices=providers_avail, title="🎯 Роли агентов"
+            )
+            if not provider:
+                continue
+            models = await asyncio.to_thread(_gpm7, provider)
+            if not models:
+                app.notify(f"Нет моделей для {provider}", severity="warning")
+                continue
+            labels = [f"{m[0]} — {m[1]}" for m in models]
+            mapping = {lbl: m[0] for lbl, m in zip(labels, models)}
+            selected = await tui_prompt(
+                app, "Модель:", choices=labels, title="🎯 Роли агентов"
+            )
+            target_model = mapping.get(selected or "")
+            if not target_model:
+                continue
+            if _action.startswith("full"):
+                ok = await asyncio.to_thread(_srm, provider, agent_name, [target_model])
+            else:
+                ok = await asyncio.to_thread(_sro, agent_name, provider, target_model)
+            if ok:
+                _display_provider = provider
+                _display_model = target_model
+                if not _action.startswith("full"):
+                    try:
+                        _readback = await asyncio.to_thread(_gro, agent_name)
+                    except Exception:
+                        _readback = None
+                    if isinstance(_readback, dict):
+                        _rb_prov = _readback.get("provider")
+                        _rb_model = _readback.get("model")
+                        if _rb_prov and _rb_model:
+                            _display_provider = str(_rb_prov)
+                            _display_model = str(_rb_model)
+                app.notify(
+                    f"Роль {agent_name}: {_display_provider}/{_display_model}",
+                    severity="information",
+                )
+            else:
+                app.notify(
+                    "Не удалось сохранить роль",
+                    severity="error",
+                )
+            continue
+
+        if choice == "8":
+            name = await tui_prompt(
+                app, "Имя нового провайдера (латиница):", free_input=True, title="➕ Провайдер"
+            )
+            if not name or not name.strip():
+                continue
+            base_url = await tui_prompt(
+                app, "Base URL (например https://api.example.com/v1):", free_input=True, title="➕ Провайдер"
+            )
+            if not base_url or not base_url.strip():
+                continue
+            api_key = await tui_prompt(
+                app, "API ключ:", free_input=True, title="➕ Провайдер"
+            )
+            if not api_key or not api_key.strip():
+                continue
+            ok = await asyncio.to_thread(
+                cfg.add_provider, name.strip(), api_key.strip(), base_url.strip()
+            )
+            app.notify(
+                f"Провайдер {name.strip()} добавлен" if ok else "Не удалось добавить провайдера",
+                severity="information" if ok else "error",
+            )
+            continue
+
+        if choice == "9":
+            providers_to_remove = list(cfg.get_all_configured_providers())
+            if not providers_to_remove:
+                app.notify("Нет настроенных провайдеров", severity="warning")
+                continue
+            name = await tui_prompt(
+                app, "Провайдер для удаления:", choices=providers_to_remove, title="➖ Удалить провайдера"
+            )
+            if not name:
+                continue
+            if await tui_confirm(app, f"Точно удалить провайдера {name}?", default=False):
+                ok = await asyncio.to_thread(cfg.remove_provider, name)
+                app.notify(
+                    f"Провайдер {name} удалён" if ok else "Не удалось удалить провайдера",
+                    severity="information" if ok else "error",
+                )
+            continue
+
 
 class EnvAccessMenuScreen(ModalScreen):
     """Меню диагностики прав доступа к каталогу проекта и venv."""
@@ -773,7 +1112,8 @@ class EnvAccessMenuScreen(ModalScreen):
                 Option("[1] Исправить права автоматически (UAC/admin)", id="1"),
                 Option("[2] Создать .venv сейчас", id="2"),
                 Option("[3] Инструкции для моей ОС", id="3"),
-                Option("[0] Назад", id="0"),
+                    Option("[4] Разрешить выполнение локальных скриптов (PowerShell)", id="4"),
+                    Option("[0] Назад", id="0"),
                 id="env-options",
             )
             with Horizontal(id="dialog-buttons"):
@@ -812,6 +1152,9 @@ async def show_env_access_settings(app) -> None:
         manual_instructions,
         probe,
         request_elevation_and_fix,
+        get_powershell_policy,
+        explain_execution_policy,
+        enable_local_scripts,
     )
 
     while True:
@@ -876,6 +1219,35 @@ async def show_env_access_settings(app) -> None:
                 app.notify("Нет активной вкладки — откройте вкладку, чтобы увидеть инструкции", severity="warning")
             continue
 
+        if choice == "4":
+            policy = get_powershell_policy()
+            try:
+                policies = policy.get("policies", {}) if isinstance(policy, dict) else {}
+                current_user_policy = policies.get("CurrentUser", "неизвестно")
+            except Exception:
+                current_user_policy = "неизвестно"
+            explain_text = explain_execution_policy()
+            ws = getattr(app, "active_workspace", None)
+            block = (
+                explain_text
+                + f"\n\nТекущая политика CurrentUser: {current_user_policy}"
+            )
+            if ws is not None:
+                ws.write_line(block, markup=False)
+            else:
+                app.notify("Откройте вкладку, чтобы увидеть объяснение политики", severity="warning")
+            if await tui_confirm(
+                app,
+                "Выполнить Set-ExecutionPolicy RemoteSigned -Scope CurrentUser? [y/N]",
+                default=False,
+            ):
+                ok, message = await asyncio.to_thread(enable_local_scripts, project_dir)
+                app.notify(
+                    message,
+                    severity="information" if ok else "warning",
+                )
+            continue
+
 
 class McpMenuScreen(ModalScreen):
     """Меню управления MCP-серверами."""
@@ -883,14 +1255,19 @@ class McpMenuScreen(ModalScreen):
     DEFAULT_CSS = _MENU_CSS
     BINDINGS = [("escape", "back", "Назад")]
 
-    def __init__(self, status_lines: List[str]) -> None:
-        """Создать экран с future и статусом MCP-серверов."""
+    def __init__(
+        self,
+        status_lines: List[str],
+        hint_lines: Optional[List[str]] = None,
+    ) -> None:
+        """Создать экран с future, статусом MCP и необязательной подсказкой."""
         super().__init__()
         self.future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._status_lines = status_lines
+        self._hint_lines = list(hint_lines or [])
 
     def compose(self) -> ComposeResult:
-        """Статус-заголовок + список действий."""
+        """Статус-заголовок + список действий и подсказки навигации."""
         header = "\n".join(self._status_lines)
         with Vertical(id="menu-box"):
             yield Label("🔌 MCP-серверы", id="menu-title")
@@ -900,11 +1277,21 @@ class McpMenuScreen(ModalScreen):
                 Option("[2] Включить/выключить", id="2"),
                 Option("[3] Удалить", id="3"),
                 Option("[4] Проверить подключение", id="4"),
+                Option("[5] Установить SDK mcp", id="5"),
+                Option("[6] Установить пакет сервера (pip)", id="6"),
+                Option("[7] Установить uv (для uvx-серверов)", id="7"),
+                Option("[8] Справка: что такое transport", id="8"),
                 Option("[0] Назад", id="0"),
                 id="mcp-options",
             )
+            if self._hint_lines:
+                yield Static("\n".join(self._hint_lines), id="mcp-last-result")
             with Horizontal(id="dialog-buttons"):
                 yield Button("[ Закрыть ]", id="cancel-btn")
+            yield Static(
+                "↑/↓ — выбор · Enter — выполнить · Esc — назад в главное меню",
+                id="mcp-nav-hint",
+            )
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """Выбор действия → резолв future."""
@@ -931,15 +1318,36 @@ class McpMenuScreen(ModalScreen):
 
 async def show_mcp_settings(app) -> None:
     """Меню управления MCP-серверами (подключение, добавление, тест)."""
+    import json
+    from app.mcp.bootstrap import split_args_line
+
     from app.mcp import get_mcp_manager
-    from app.mcp.config_store import default_entry, load_servers
+    from app.mcp.config_store import (
+        default_entry,
+        load_servers,
+        normalize_command_entry,
+        transport_help_lines,
+    )
 
     manager = get_mcp_manager()
+    last_result: Optional[str] = None
+    last_result_ok: Optional[bool] = None
 
     while True:
         status = await asyncio.to_thread(manager.status)
 
         status_lines: List[str] = []
+        hint_lines: List[str] = []
+        if last_result:
+            if last_result_ok is True:
+                prefix = "✔ "
+            elif last_result_ok is False:
+                prefix = "⚠ "
+            else:
+                prefix = "ℹ "
+            hint_lines.append(f"{prefix}{last_result}")
+            last_result = None
+            last_result_ok = None
         if not status:
             status_lines.append("Серверы не настроены — добавьте первый")
         else:
@@ -959,168 +1367,357 @@ async def show_mcp_settings(app) -> None:
                 )
                 if item.get("error"):
                     line += f" | ошибка: {item['error']}"
+                _cmd = item.get("command") or ""
+                if _cmd:
+                    _args_joined = " ".join(
+                        str(a) for a in (item.get("args") or [])
+                    )
+                    _launcher = _cmd + (f" {_args_joined}" if _args_joined else "")
+                    line += f" (launcher: {_launcher})"
                 status_lines.append(line)
 
-        choice = await push_modal(app, lambda: McpMenuScreen(status_lines))
+        choice = await push_modal(
+            app,
+            lambda _s=status_lines, _h=hint_lines: McpMenuScreen(_s, _h),
+        )
         if choice is None or choice == "0":
             return
 
-        if choice == "1":
-            name = await tui_prompt(
-                app, "Имя сервера (латиница):", free_input=True, title="🔌 MCP"
-            )
-            if not name or not name.strip():
-                continue
-            transport = await tui_prompt(
-                app,
-                "Transport:",
-                choices=["stdio", "http", "sse"],
-                title="🔌 MCP transport",
-            )
-            if not transport:
-                continue
+        try:
+            if choice == "1":
+                name = await tui_prompt(
+                    app, "Имя сервера (латиница):", free_input=True, title="🔌 MCP"
+                )
+                if not name or not name.strip():
+                    continue
+                try:
+                    _existing_servers = load_servers()
+                except Exception:
+                    _existing_servers = []
+                _target_cf = str(name).strip().casefold()
+                _dup_srv = None
+                for _s in _existing_servers:
+                    try:
+                        if _s.get("name") == name.strip():
+                            _dup_srv = _s
+                            break
+                        if str(_s.get("name", "")).strip().casefold() == _target_cf:
+                            _dup_srv = _s
+                            break
+                    except Exception:
+                        continue
+                if _dup_srv is not None:
+                    _dup_name = _dup_srv.get("name", "")
+                    last_result = (
+                        f"Сервер с именем «{_dup_name}» уже существует. "
+                        f"Введите другое имя."
+                    )
+                    last_result_ok = False
+                    app.notify(last_result, severity="warning")
+                    continue
+                transport = await tui_prompt(
+                    app,
+                    "Transport:\n" + "\n".join(transport_help_lines()),
+                    choices=["stdio", "http", "sse"],
+                    default="stdio",
+                    hint=None,
+                    title="🔌 MCP transport",
+                )
+                if not transport:
+                    continue
 
-            entry = default_entry(name.strip(), transport)
+                entry = default_entry(name.strip(), transport)
 
-            scope = await tui_prompt(
-                app,
-                "Назначение MCP-сервера:\n"
-                "  1 — orchestrator — 🎯 Только для Оркестратора и Пре-фильтра (анализ и планирование)\n"
-                "  2 — tester — 🧪 Только для Тестировщика (тестирование и верификация)\n"
-                "  3 — all — 🌐 Для всех агентов (Оркестратор, Пре-фильтр и Тестировщик)\n\n"
-                "Введите 1/2/3, названия роли (orchestrator/tester/all) или Enter для 'all'.",
-                choices=[
-                    "1 — orchestrator — 🎯 Только для Оркестратора и Пре-фильтра",
-                    "2 — tester — 🧪 Только для Тестировщика",
-                    "3 — all — 🌐 Для всех агентов",
-                ],
-                free_input=True,
-                title="🔌 Назначение MCP-сервера",
-            )
-            if scope is None:
-                scope_value = "all"
-            else:
-                scope_norm = str(scope).strip().lower()
-                if scope_norm.startswith("1") or scope_norm in ("orchestrator", "оркестратор"):
-                    scope_value = "orchestrator"
-                elif scope_norm.startswith("2") or scope_norm in ("tester", "тестировщик", "тестер"):
-                    scope_value = "tester"
-                else:
+                scope = await tui_prompt(
+                    app,
+                    "Назначение MCP-сервера:\n"
+                    "  1 — orchestrator — 🎯 Только для Оркестратора и Пре-фильтра (анализ и планирование)\n"
+                    "  2 — tester — 🧪 Только для Тестировщика (тестирование и верификация)\n"
+                    "  3 — all — 🌐 Для всех агентов (Оркестратор, Пре-фильтр и Тестировщик)\n\n"
+                    "Введите 1/2/3, названия роли (orchestrator/tester/all) или Enter для 'all'.",
+                    choices=[
+                        "1 — orchestrator — 🎯 Только для Оркестратора и Пре-фильтра",
+                        "2 — tester — 🧪 Только для Тестировщика",
+                        "3 — all — 🌐 Для всех агентов",
+                    ],
+                    free_input=True,
+                    title="🔌 Назначение MCP-сервера",
+                )
+                if scope is None:
                     scope_value = "all"
-            entry["target_agents"] = scope_value
+                else:
+                    scope_norm = str(scope).strip().lower()
+                    if scope_norm.startswith("1") or scope_norm in ("orchestrator", "оркестратор"):
+                        scope_value = "orchestrator"
+                    elif scope_norm.startswith("2") or scope_norm in ("tester", "тестировщик", "тестер"):
+                        scope_value = "tester"
+                    else:
+                        scope_value = "all"
+                entry["target_agents"] = scope_value
 
-            if transport == "stdio":
-                command = await tui_prompt(
-                    app,
-                    "Команда (например npx):",
-                    free_input=True,
-                    title="🔌 MCP",
+                if transport == "stdio":
+                    command = await tui_prompt(
+                        app,
+                        "Команда — имя исполняемого файла (uvx, npx, python) "
+                        "или полный путь к нему (сохраняется как есть); "
+                        "аргументы — в следующем поле:",
+                        free_input=True,
+                        title="🔌 MCP",
+                    )
+                    if not command or not command.strip():
+                        continue
+                    entry["command"] = command.strip()
+
+                    args_raw = await tui_prompt(
+                        app,
+                        "Аргументы через пробел (например: blenderwright) — Enter, если нет:",
+                        free_input=True,
+                        title="🔌 MCP",
+                    )
+                    if args_raw and args_raw.strip():
+                        entry["args"] = split_args_line(args_raw)
+                else:
+                    url = await tui_prompt(
+                        app, "URL:", free_input=True, title="🔌 MCP"
+                    )
+                    if not url or not url.strip():
+                        continue
+                    entry["url"] = url.strip()
+
+                timeout_raw = await tui_prompt(
+                    app, "Timeout, сек (по умолчанию 60):", free_input=True, title="🔌 MCP"
                 )
-                if not command or not command.strip():
-                    continue
-                entry["command"] = command.strip()
+                if timeout_raw and timeout_raw.strip().isdigit():
+                    entry["timeout"] = int(timeout_raw.strip())
 
-                args_raw = await tui_prompt(
-                    app,
-                    "Аргументы через пробел (Enter — нет):",
-                    free_input=True,
-                    title="🔌 MCP",
-                )
-                if args_raw and args_raw.strip():
-                    entry["args"] = args_raw.split()
-            else:
-                url = await tui_prompt(
-                    app, "URL:", free_input=True, title="🔌 MCP"
-                )
-                if not url or not url.strip():
-                    continue
-                entry["url"] = url.strip()
+                entry, notice = normalize_command_entry(entry)
+                if notice:
+                    app.notify(notice, severity="information")
+                    last_result = notice
+                    last_result_ok = None
 
-            timeout_raw = await tui_prompt(
-                app, "Timeout, сек (Enter = 60):", free_input=True, title="🔌 MCP"
-            )
-            if timeout_raw and timeout_raw.strip().isdigit():
-                entry["timeout"] = int(timeout_raw.strip())
-
-            ok, msg = await asyncio.to_thread(manager.add_server, entry)
-            if ok:
-                app.notify(msg, severity="information")
-            else:
-                app.notify(msg, severity="error")
-            continue
-
-        if choice == "2":
-            servers = load_servers()
-            if not servers:
-                app.notify("Нет настроенных серверов", severity="warning")
-                continue
-            labels: List[str] = []
-            mapping: Dict[str, Dict] = {}
-            for item in servers:
-                name = item.get("name", "")
-                enabled_mark = "✅" if item.get("enabled", True) else "🚫"
-                label = f"{name} — {enabled_mark}"
-                labels.append(label)
-                mapping[label] = item
-            selected = await tui_prompt(
-                app, "Выберите сервер:", choices=labels, title="🔌 MCP"
-            )
-            target = mapping.get(selected or "")
-            if target is None:
-                continue
-            new_enabled = not target.get("enabled", True)
-            await asyncio.to_thread(
-                manager.set_enabled, target.get("name"), new_enabled
-            )
-            app.notify(
-                f"Сервер {target.get('name')} "
-                f"{'включён' if new_enabled else 'выключен'}",
-                severity="information",
-            )
-            continue
-
-        if choice == "3":
-            servers = load_servers()
-            if not servers:
-                app.notify("Нет настроенных серверов", severity="warning")
-                continue
-            labels = [item.get("name", "") for item in servers]
-            selected = await tui_prompt(
-                app,
-                "Выберите сервер для удаления:",
-                choices=labels,
-                title="🔌 MCP",
-            )
-            if not selected:
-                continue
-            if await tui_confirm(
-                app, f"Точно удалить сервер {selected}?", default=False
-            ):
-                await asyncio.to_thread(manager.remove_server, selected)
-                app.notify(f"Сервер {selected} удалён", severity="information")
-            continue
-
-        if choice == "4":
-            servers = load_servers()
-            if not servers:
-                app.notify("Нет настроенных серверов", severity="warning")
-                continue
-            labels = [item.get("name", "") for item in servers]
-            selected = await tui_prompt(
-                app,
-                "Выберите сервер для проверки:",
-                choices=labels,
-                title="🔌 MCP",
-            )
-            if not selected:
-                continue
-            ok, msg = await asyncio.to_thread(manager.test_connection, selected)
-            ws = getattr(app, "active_workspace", None)
-            if ws is not None:
-                ws.write_line(
-                    f"[{selected}] {'✅ ' if ok else '❌ '}{msg}", markup=False
-                )
-            else:
+                ok, msg = await asyncio.to_thread(manager.add_server, entry)
+                last_result = msg
+                last_result_ok = ok
                 app.notify(msg, severity="information" if ok else "error")
+                continue
+
+            if choice == "2":
+                servers = load_servers()
+                if not servers:
+                    app.notify("Нет настроенных серверов", severity="warning")
+                    continue
+                labels: List[str] = []
+                mapping: Dict[str, Dict] = {}
+                for item in servers:
+                    sname = item.get("name", "")
+                    enabled_mark = "✅" if item.get("enabled", True) else "🚫"
+                    label = f"{sname} — {enabled_mark}"
+                    labels.append(label)
+                    mapping[label] = item
+                selected = await tui_prompt(
+                    app, "Выберите сервер:", choices=labels, title="🔌 MCP"
+                )
+                target = mapping.get(selected or "")
+                if target is None:
+                    continue
+                new_enabled = not target.get("enabled", True)
+                ok, msg = await asyncio.to_thread(
+                    manager.set_enabled, target.get("name"), new_enabled
+                )
+                last_result = msg
+                last_result_ok = ok
+                app.notify(msg, severity="information" if ok else "error")
+                continue
+
+            if choice == "3":
+                servers = load_servers()
+                if not servers:
+                    app.notify("Нет настроенных серверов", severity="warning")
+                    continue
+                labels = [item.get("name", "") for item in servers]
+                selected = await tui_prompt(
+                    app,
+                    "Выберите сервер для удаления:",
+                    choices=labels,
+                    title="🔌 MCP",
+                )
+                if not selected:
+                    continue
+                if await tui_confirm(
+                    app,
+                    f"Удалить сервер '{selected}'? Будет удалён только конфиг; "
+                    f"артефакты .ai-agent/mcp_outputs останутся.",
+                    default=False,
+                ):
+                    ok, msg = await asyncio.to_thread(manager.remove_server, selected)
+                    last_result = msg
+                    last_result_ok = ok
+                    app.notify(msg, severity="information" if ok else "error")
+                continue
+
+            if choice == "4":
+                servers = load_servers()
+                if not servers:
+                    app.notify("Нет настроенных серверов", severity="warning")
+                    continue
+                labels = [item.get("name", "") for item in servers]
+                selected = await tui_prompt(
+                    app,
+                    "Выберите сервер для проверки:",
+                    choices=labels,
+                    title="🔌 MCP",
+                )
+                if not selected:
+                    continue
+                ok, msg = await asyncio.to_thread(manager.test_connection, selected)
+                ws = getattr(app, "active_workspace", None)
+                if ws is not None:
+                    try:
+                        ws.write_line(
+                            f"[{selected}] {'✅ ' if ok else '❌ '}{msg}", markup=False
+                        )
+                    except Exception:
+                        app.notify(
+                            msg,
+                            severity="information" if ok else "error",
+                        )
+                else:
+                    app.notify(msg, severity="information" if ok else "error")
+                last_result = msg
+                last_result_ok = ok
+                continue
+
+            if choice == "5":
+                if await tui_confirm(
+                    app,
+                    "Будет выполнен: python -m pip install mcp. Установить SDK mcp?",
+                    default=False,
+                ):
+                    from app.mcp import bootstrap as _mcp_bootstrap
+                    ok, msg = await asyncio.to_thread(_mcp_bootstrap.ensure_mcp_sdk, True)
+                    app.notify(msg, severity="information" if ok else "error")
+                    last_result = (
+                        f"{msg} Готово. Нажмите [4], чтобы проверить сервер, "
+                        f"или Esc — назад."
+                    )
+                    last_result_ok = ok
+                else:
+                    app.notify("Установка отклонена", severity="information")
+                    last_result = "Установка отклонена"
+                    last_result_ok = None
+                continue
+
+            if choice == "6":
+                package = await tui_prompt(
+                    app,
+                    "Имя pip-пакета для установки:",
+                    free_input=True,
+                    title="🔌 MCP: установка пакета",
+                )
+                if not package or not package.strip():
+                    continue
+                if await tui_confirm(
+                    app,
+                    f"Установить пакет '{package.strip()}' через pip?",
+                    default=False,
+                ):
+                    from app.mcp import bootstrap as _mcp_bootstrap
+                    ok, msg = await asyncio.to_thread(
+                        _mcp_bootstrap.install_server_package, package.strip()
+                    )
+                    app.notify(msg, severity="information" if ok else "error")
+                    last_result = (
+                        f"{msg} Готово. Нажмите [4], чтобы проверить сервер, "
+                        f"или Esc — назад."
+                    )
+                    last_result_ok = ok
+                else:
+                    app.notify("Установка отклонена", severity="information")
+                    last_result = "Установка отклонена"
+                    last_result_ok = None
+                continue
+
+            if choice == "7":
+                if await tui_confirm(
+                    app,
+                    "Будет выполнен: python -m pip install uv "
+                    "(даёт команды uv и uvx). Установить?",
+                    default=False,
+                ):
+                    from app.mcp import bootstrap as _mcp_bootstrap
+                    ok, msg = await asyncio.to_thread(
+                        _mcp_bootstrap.install_server_package, "uv"
+                    )
+                    try:
+                        from app.mcp.bootstrap import resolve_launcher_extended
+                        _uvx_path, _uvx_hint = resolve_launcher_extended("uvx")
+                    except Exception:
+                        _uvx_path, _uvx_hint = "", ""
+                    try:
+                        if not _uvx_hint:
+                            msg = f"{msg} uvx найден: {_uvx_path}."
+                        else:
+                            msg = (
+                                f"{msg} uvx пока не найден в PATH — перезапустите "
+                                f"приложение или укажите полный путь в поле «Команда»."
+                            )
+                    except Exception:
+                        pass
+                    last_result = (
+                        f"{msg} Готово. Повторите [1] Добавить сервер и "
+                        f"[4] Проверить подключение."
+                    )
+                    last_result_ok = ok
+                    app.notify(msg, severity="information" if ok else "error")
+                else:
+                    last_result = "Установка отклонена"
+                    last_result_ok = None
+                    app.notify("Установка отклонена", severity="information")
+                continue
+
+            if choice == "8":
+                help_lines = transport_help_lines()
+                examples: List[str] = []
+                specs = (
+                    ("fetch", "stdio"),
+                    ("remote", "http"),
+                    ("remote-sse", "sse"),
+                )
+                for ename, etransport in specs:
+                    try:
+                        example_entry = default_entry(ename, etransport)
+                        if etransport == "stdio":
+                            example_entry["command"] = "uvx"
+                            example_entry["args"] = ["mcp-server-fetch"]
+                        else:
+                            example_entry["url"] = "https://example.com/mcp"
+                        rendered = json.dumps(
+                            example_entry, ensure_ascii=False, indent=2
+                        )
+                        examples.append(f"--- {etransport} ---\n{rendered}")
+                    except Exception:
+                        continue
+                text = "\n".join(help_lines)
+                if examples:
+                    text += "\n\n" + "\n\n".join(examples)
+                ws = getattr(app, "active_workspace", None)
+                if ws is not None:
+                    try:
+                        ws.write_line(text, markup=False)
+                    except Exception:
+                        app.notify(text, severity="information")
+                else:
+                    app.notify(text, severity="information")
+                last_result = "Справка выведена в чат вкладки. Esc — назад."
+                last_result_ok = None
+                continue
+
+        except Exception as exc:
+            last_result = f"Ошибка: {exc}"
+            last_result_ok = False
+            app.notify(f"Ошибка: {exc}", severity="error")
             continue
+
+
 

@@ -1600,6 +1600,12 @@ def parse_agent_code_blocks(response: str) -> List[ParsedCodeBlock]:
         # Извлекаем метаданные
         file_path = _extract_field(block_content, "FILE")
         mode = _extract_field(block_content, "MODE")
+        # Canonicalize fused/underscored Python mode names via shared helper.
+        try:
+            from app.services.file_modifier import normalize_python_mode_name as _normalize_py_mode
+            mode = _normalize_py_mode(mode)
+        except ImportError:
+            logger.debug("normalize_python_mode_name unavailable; keeping raw MODE")
         target_class = _extract_field(block_content, "TARGET_CLASS")
         target_method = _extract_field(block_content, "TARGET_METHOD")
         target_function = _extract_field(block_content, "TARGET_FUNCTION")
@@ -1621,6 +1627,8 @@ def parse_agent_code_blocks(response: str) -> List[ParsedCodeBlock]:
                 "INSERT_IN_FUNCTION", "PATCH_METHOD", "ADD_NEW_FUNCTION",
                 "ADD_ATTRIBUTE", "INSERT_INTO_METHOD", "ADD_LINES",
                 "INSERT_INTO_CLASS",
+                "PY_INSERT_NEW", "PY PATCH IN METHOD/FUNCTION",
+                "PATCH IN METHOD/FUNCTION",
             ):
                 insert_after = _anchor_pattern
             elif insert_before is None and _mode_u in (
@@ -1776,6 +1784,22 @@ def _extract_field(content: str, field_name: str) -> Optional[str]:
             _ml_value = _ml_match.group(1).strip()
             _ml_value = _strip_wrapping_backticks(_ml_value)
             _ml_value = _decode_escaped_newlines(_ml_value)
+            # Strip trailing bare ``#`` metadata commentary lines that are
+            # explanatory notes rather than part of the anchor/pattern value.
+            # Only lines that begin with ``#`` at column 0 are removed (from
+            # the end), so indented code lines, inline comments and blank
+            # lines inside a genuine multiline pattern are preserved.
+            if _ml_value:
+                _value_lines = _ml_value.split('\n')
+                _last_keep = -1
+                for _i, _ln in enumerate(_value_lines):
+                    if _ln.strip() == '':
+                        continue
+                    if _ln.startswith('#'):
+                        continue
+                    _last_keep = _i
+                if _last_keep != -1 and _last_keep < len(_value_lines) - 1:
+                    _ml_value = '\n'.join(_value_lines[:_last_keep + 1])
             if _ml_value:
                 return _ml_value
 

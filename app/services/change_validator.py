@@ -612,6 +612,18 @@ class ChangeValidator:
             # ========================================================================
 
             adapter_manager = AdapterManager.get_instance(project_root=self.vfs.project_root, vfs=self.vfs)
+
+            # [go.sum] Quiet sanity check BEFORE DependencyManager init / config
+            # materialization: a malformed staged go.sum must never reach the disk.
+            # Pure string check, no subprocess, never raises, no ValidationIssue.
+            go_adapter_for_sum = None
+            try:
+                from app.services.go_adapter import GoAdapter
+                go_adapter_for_sum = GoAdapter(project_root=self.vfs.project_root, vfs=self.vfs)
+                go_adapter_for_sum.sanitize_go_sum()
+            except Exception as e:
+                logger.debug(f"[SYNTAX] go.sum sanitize skipped: {e}")
+
             dependency_manager = DependencyManager(project_root=self.vfs.project_root, vfs=self.vfs)
 
             # ========================================================================
@@ -628,6 +640,14 @@ class ChangeValidator:
                             logger.warning(f"[SYNTAX] Some {lang} dependencies failed to install: {install_result.failed} failed")
             except Exception as e:
                 logger.warning(f"[SYNTAX] Failed to pre-install dependencies from config files: {e}")
+
+            # [go.sum] Pick up the copy regenerated on disk by the pre-install above.
+            # This is the safe (main-thread) hand-off of the background disk repair.
+            if go_adapter_for_sum is not None:
+                try:
+                    go_adapter_for_sum.sanitize_go_sum()
+                except Exception as e:
+                    logger.debug(f"[SYNTAX] go.sum re-sanitize skipped: {e}")
 
 # Launch silent dependency installation in background thread
             try:
@@ -2451,11 +2471,22 @@ exclude =
                                 individual_results = compile_result.get('by_language', {}).get(language, {}).get('results', [])
                                 failed_files = compile_result.get('failed_files', [])
                                 stderr = compile_result.get('stderr', '')
-                            
-                                # Check for missing dependencies before reporting errors
-                                missing_deps = dependency_manager.detect_missing_dependencies_from_errors(
-                                    stderr, language
+                                _lang_result = compile_result.get('by_language', {}).get(language, {})
+                                batch_env = (
+                                    _lang_result.get('error_kind') == 'environment'
+                                    or (
+                                        _is_environment_compile_failure(stderr, None)
+                                        and not _is_missing_dependency_diagnostic(stderr)
+                                    )
                                 )
+
+                                # Skip dependency install entirely on environment failures
+                                if batch_env:
+                                    missing_deps = []
+                                else:
+                                    missing_deps = dependency_manager.detect_missing_dependencies_from_errors(
+                                        stderr, language
+                                    )
                             
                                 if missing_deps:
                                     logger.info(f"[RUNTIME] Detected missing dependencies for {language}: {missing_deps}")
@@ -2504,46 +2535,95 @@ exclude =
                                                 result.runtime_files_checked += 1
                                                 result.runtime_files_passed += 1
                                         else:
-                                            error_message = (
-                                                f"Type check failed for {language} file.\n"
-                                                f"Error output:\n{file_stderr[:500]}"
+                                            is_env = batch_env or _is_environment_compile_failure(
+                                                file_stderr, file_result
                                             )
-                                        
+                                            if is_env:
+                                                logger.info(
+                                                    f"RUNTIME SKIPPED ({language}, env): {file_path}"
+                                                )
+                                                issues.append(ValidationIssue(
+                                                    level=ValidationLevel.RUNTIME,
+                                                    severity=IssueSeverity.WARNING,
+                                                    file_path=file_path,
+                                                    message=(
+                                                        f"Type check skipped for {language} file "
+                                                        f"(tooling/environment issue, not a code error).\n"
+                                                        f"Details:\n{file_stderr[:500]}"
+                                                    ),
+                                                    code=f"{language}_environment_warning",
+                                                    suggestion=(
+                                                        "Install Node.js and TypeScript, then run "
+                                                        "npm install in the project root."
+                                                    ),
+                                                    language=language,
+                                                ))
+                                                if result is not None:
+                                                    result.runtime_files_checked += 1
+                                                    result.runtime_files_skipped += 1
+                                            else:
+                                                error_message = (
+                                                    f"Type check failed for {language} file.\n"
+                                                    f"Error output:\n{file_stderr[:500]}"
+                                                )
+
+                                                issues.append(ValidationIssue(
+                                                    level=ValidationLevel.RUNTIME,
+                                                    severity=IssueSeverity.ERROR,
+                                                    file_path=file_path,
+                                                    message=error_message,
+                                                    code=f"{language}_compile_error",
+                                                    suggestion=f"Fix the {language} type errors shown above",
+                                                    language=language,
+                                                ))
+
+                                                logger.warning(f"RUNTIME FAILED ({language}): {file_path}")
+                                                if result is not None:
+                                                    result.runtime_files_checked += 1
+                                                    result.runtime_files_failed += 1
+                                else:
+                                    # No individual results - batch classification
+                                    _batch_is_env = batch_env or _is_environment_compile_failure(
+                                        stderr, None
+                                    )
+                                    for file_path in [fp for _, fp in language_files]:
+                                        if _batch_is_env:
+                                            issues.append(ValidationIssue(
+                                                level=ValidationLevel.RUNTIME,
+                                                severity=IssueSeverity.WARNING,
+                                                file_path=file_path,
+                                                message=(
+                                                    f"Type check skipped for {language} file "
+                                                    f"(tooling/environment issue, not a code error).\n"
+                                                    f"Details:\n{stderr[:500]}"
+                                                ),
+                                                code=f"{language}_environment_warning",
+                                                suggestion=(
+                                                    "Install Node.js and TypeScript, then run "
+                                                    "npm install in the project root."
+                                                ),
+                                                language=language,
+                                            ))
+                                            if result is not None:
+                                                result.runtime_files_checked += 1
+                                                result.runtime_files_skipped += 1
+                                        else:
+                                            error_message = (
+                                                f"Batch compilation failed for {language} files.\n"
+                                                f"Error output:\n{stderr[:500]}"
+                                            )
                                             issues.append(ValidationIssue(
                                                 level=ValidationLevel.RUNTIME,
                                                 severity=IssueSeverity.ERROR,
                                                 file_path=file_path,
                                                 message=error_message,
                                                 code=f"{language}_compile_error",
-                                                suggestion=f"Fix the {language} type errors shown above",
+                                                suggestion=f"Fix the {language} compilation errors shown above",
                                                 language=language,
-                                            ))                                        
-                                        
-                                            logger.warning(f"RUNTIME FAILED ({language}): {file_path}")
+                                            ))
                                             if result is not None:
                                                 result.runtime_files_checked += 1
                                                 result.runtime_files_failed += 1
-                                else:
-                                    # No individual results, report batch error
-                                    for file_path in [fp for _, fp in language_files]:
-                                        error_message = (
-                                            f"Batch compilation failed for {language} files.\n"
-                                            f"Error output:\n{stderr[:500]}"
-                                        )
-                                    
-                                        issues.append(ValidationIssue(
-                                            level=ValidationLevel.RUNTIME,
-                                            severity=IssueSeverity.ERROR,
-                                            file_path=file_path,
-                                            message=error_message,
-                                            code=f"{language}_compile_error",
-                                            suggestion=f"Fix the {language} compilation errors shown above",
-                                            language=language,
-                                        ))
-                                    
-                                        if result is not None:
-                                            result.runtime_files_checked += 1
-                                            result.runtime_files_failed += 1
                     
                         except Exception as e:
                             logger.error(f"RUNTIME ERROR ({language}): Batch compilation failed - {e}")
@@ -2723,3 +2803,201 @@ exclude =
     
     def __repr__(self) -> str:
         return f"ChangeValidator(levels={[l.value for l in self.config.enabled_levels]})"
+
+
+def _is_environment_compile_failure(stderr, file_result=None) -> bool:
+    """Classify a compile failure as environment/tooling vs real type error.
+
+    Priority order:
+    1. ``file_result['error_kind']`` 'environment' → True. 'type_error' → False
+       UNLESS the aggregate text is exclusively missing-dependency diagnostics
+       (package ``TS2307`` / ``TS2875`` / ``TS2688``), in which case the
+       dependency rule below applies so auto-install still runs.
+    2. Known TypeScript tooling/configuration diagnostics (``TS5108`` /
+       ``TS5102`` codes, removed/deprecated/unknown compiler-option text, and
+       ``tsconfig.json(...)`` config diagnostics without a source-file
+       diagnostic) → True, even though they match ``error TS\\d+``.
+    3. Missing-dependency-only diagnostics (package TS2307/TS2875/TS2688) →
+       True, without overriding tooling or launcher classification.
+    4. Any other real source diagnostic (``error TS####``) → False.
+    5. Known environment markers → True.
+    6. Otherwise False.
+
+    Never raises.
+    """
+    try:
+        if stderr is None:
+            text = ""
+        elif isinstance(stderr, str):
+            text = stderr
+        else:
+            text = str(stderr)
+    except Exception:
+        text = ""
+
+    lowered = text.lower()
+
+    try:
+        if isinstance(file_result, dict):
+            kind = file_result.get('error_kind')
+            if kind == 'environment':
+                return True
+            if kind == 'type_error':
+                try:
+                    if not _is_missing_dependency_diagnostic(text):
+                        return False
+                except Exception:
+                    return False
+    except Exception:
+        pass
+
+    # Step 2: explicit tooling/configuration TS diagnostic codes → environment.
+    try:
+        tooling_codes = ("ts5108", "ts5102")
+        for tc in tooling_codes:
+            if tc in lowered:
+                return True
+    except Exception:
+        pass
+
+    # Step 2b: text markers for removed/deprecated/unknown compiler options.
+    try:
+        tooling_patterns = (
+            r"option\s+'[^']+'\s+has\s+been\s+removed",
+            r"option\s+'[^']+'\s+has\s+been\s+deprecated",
+            r"unknown\s+compiler\s+option",
+        )
+        for pattern in tooling_patterns:
+            if re.search(pattern, lowered):
+                return True
+    except Exception:
+        pass
+
+    # Step 2c: tsconfig.json(...) config diagnostics without a source-file
+    # diagnostic must be treated as tooling/environment.
+    try:
+        if re.search(r'tsconfig(?:\.\w+)?\.json\s*\(\s*\d+', lowered):
+            if not re.search(r'[^\s(]+\.(?:ts|tsx|js|jsx)\(\s*\d+', lowered):
+                return True
+    except Exception:
+        pass
+
+    # Step 3: missing-dependency-only diagnostics → environment.
+    try:
+        if _is_missing_dependency_diagnostic(text):
+            return True
+    except Exception:
+        pass
+
+    # Step 4: any other real source diagnostic → not an environment failure.
+    try:
+        if re.search(r'error\s+TS\d+', text, re.I):
+            return False
+    except Exception:
+        pass
+
+    markers = (
+        "winerror 2",
+        "command line is too long",
+        "not available",
+        "typescript compiler not found",
+        "tsc not available",
+        "node_modules not found",
+        "failed to link node_modules",
+        "no such file or directory",
+        "compilation timed out",
+        "compilation check error",
+        "cannot find module 'typescript'",
+    )
+    for marker in markers:
+        if marker in lowered:
+            return True
+    return False
+
+
+
+
+def _is_missing_dependency_diagnostic(stderr) -> bool:
+    """Classify compiler output as missing-dependency-only diagnostics.
+
+    Returns ``True`` only when ALL of the following hold, otherwise ``False``:
+
+    1. The text contains at least one ``error TS####`` diagnostic line and
+       every such line carries one of the dependency codes ``TS2307`` /
+       ``TS2875`` / ``TS2688`` (case-insensitive).
+    2. For ``TS2307`` lines, any quoted module specifier is a package
+       specifier (it does not begin with ``.``, ``/``, ``\\`` or a Windows
+       drive letter). Relative-import typos must not be classified here.
+    3. The text contains no launch/environment markers (``winerror`` /
+       ``command line is too long`` / ``no such file or directory`` /
+       ``compiler not found`` / ``not available`` / ``timed out``) so genuine
+       launcher failures keep the existing environment path.
+
+    Deterministic, no I/O and never raises. Non-str input is stringified
+    defensively and degrades to ``False`` when nothing matches.
+    """
+    try:
+        if stderr is None:
+            text = ""
+        elif isinstance(stderr, str):
+            text = stderr
+        else:
+            text = str(stderr)
+    except Exception:
+        return False
+
+    if not text:
+        return False
+
+    lowered = text.lower()
+
+    # Step 3: launch/environment markers must not be present.
+    env_markers = (
+        "winerror",
+        "command line is too long",
+        "no such file or directory",
+        "compiler not found",
+        "not available",
+        "timed out",
+    )
+    for marker in env_markers:
+        if marker in lowered:
+            return False
+
+    # Step 1: collect every `error TS####` diagnostic line.
+    diagnostic_lines = []
+    try:
+        for line in text.splitlines():
+            if re.search(r'error\s+TS\d+', line, re.I):
+                diagnostic_lines.append(line)
+    except Exception:
+        return False
+
+    if not diagnostic_lines:
+        return False
+
+    dependency_codes = ("ts2307", "ts2875", "ts2688")
+
+    for line in diagnostic_lines:
+        match = re.search(r'error\s+(TS\d+)', line, re.I)
+        if not match:
+            return False
+        code = match.group(1).lower()
+        if code not in dependency_codes:
+            return False
+
+        # Step 2: TS2307 module specifier must be a package, not relative/absolute.
+        if code == "ts2307":
+            try:
+                specifiers = re.findall(r'["\']([^"\']+)["\']', line)
+            except Exception:
+                specifiers = []
+            for specifier in specifiers:
+                if not specifier:
+                    continue
+                if specifier.startswith(('.', '/', '\\')):
+                    return False
+                if re.match(r'^[a-zA-Z]:[\\/]', specifier):
+                    return False
+
+    return True

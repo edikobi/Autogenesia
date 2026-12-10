@@ -103,6 +103,7 @@ class StagingErrorType(Enum):
     MISSING_TARGET_CLASS = "missing_target_class"
     MISSING_TARGET_METHOD = "missing_target_method"
     MISSING_TARGET_FUNCTION = "missing_target_function"
+    INVALID_TARGET_SELECTION = "invalid_target_selection"
 
     # Mode/parser errors
     INVALID_MODE = "invalid_mode"
@@ -135,30 +136,43 @@ class StagingErrorType(Enum):
 
 # советы по ошибкам стенджинга
 def get_staging_error_guidance(error_type: StagingErrorType) -> dict:
-    """Returns AI-friendly description and solution algorithm for each staging error type."""
+    """Returns AI-friendly description and solution algorithm for each staging error type.
+
+    Canonical Python-mode vocabulary used throughout this guidance is limited to
+    ``REPLACE_FILE``, ``REPLACE_METHOD``, ``INSERT_INTO_CLASS``,
+    ``PY REPLACE CLASS/FUNCTION``, ``PY PATCH IN METHOD/FUNCTION``,
+    ``PY REPLACE IN METHOD/FUNCTION``, ``PY_REPLACE_EXISTING`` and
+    ``PY_INSERT_NEW``. Frozen non-Python ``DIFF_*`` names remain unchanged and
+    may still be referenced in the non-Python guidance. Metadata field names
+    such as ``REPLACE_PATTERN``, ``REPLACE_PATTERN_LINE``, ``TARGET_CLASS``,
+    ``TARGET_METHOD``, ``TARGET_FUNCTION``, ``INSERT_AFTER``,
+    ``INSERT_BEFORE``, ``INSERT_AFTER_TARGET``, ``INSERT_BEFORE_TARGET``,
+    ``ANCHOR_PATTERN`` and ``MODE`` are fields, not modes, and must remain
+    verbatim wherever they appear.
+    """
     guidance_map = {
         StagingErrorType.CLASS_NOT_FOUND: {
             "description": "The class specified in TARGET_CLASS does not exist in the file.",
             "cause": "Typo in class name, wrong file, or class was renamed/removed.",
-            "solution": "1. Use read_file to verify the exact class name. 2. Check for typos (case-sensitive). 3. If class doesn't exist, use ADD_NEW_CLASS mode instead of REPLACE_CLASS. 4. If class is in different file, update FILE path.",
-            "mode_hint": "Consider ADD_CLASS if creating new class",
+            "solution": "1. Use read_file to verify the exact class name. 2. Check for typos (case-sensitive). 3. If the class does not exist, use PY_INSERT_NEW to add a new Python class. 4. To replace a whole class, use PY REPLACE CLASS/FUNCTION with TARGET_CLASS. 5. For interior changes, use PY REPLACE IN METHOD/FUNCTION. 6. If the class is in a different file, update the FILE path.",
+            "mode_hint": "Use PY_INSERT_NEW for a genuinely new class; use PY REPLACE CLASS/FUNCTION with TARGET_CLASS for a whole-class replacement; use PY REPLACE IN METHOD/FUNCTION for interior changes.",
         },
         StagingErrorType.METHOD_NOT_FOUND: {
             "description": "The method specified in TARGET_METHOD does not exist in the target class.",
             "cause": "Typo in method name, method is in different class, or method doesn't exist yet.",
-            "solution": "1. Verify method name spelling (case-sensitive). 2. Check if method is in the correct class. 3. If method doesn't exist, use ADD_METHOD mode instead of REPLACE_METHOD. 4. If method is a standalone function, use REPLACE_FUNCTION with TARGET_FUNCTION.",
-            "mode_hint": "Use ADD_METHOD to add new method, or REPLACE_FUNCTION if it's not in a class",
+            "solution": "1. Verify method name spelling (case-sensitive). 2. Check if method is in the correct class. 3. If method doesn't exist, use INSERT_INTO_CLASS to add it. 4. If method is a standalone function, use PY REPLACE CLASS/FUNCTION with TARGET_FUNCTION.",
+                "mode_hint": "Use INSERT_INTO_CLASS to add a new method, or PY REPLACE CLASS/FUNCTION with TARGET_FUNCTION if it is not in a class",
         },
         StagingErrorType.FUNCTION_NOT_FOUND: {
             "description": "The function specified in TARGET_FUNCTION does not exist at module level.",
             "cause": "Typo in function name, function is inside a class (method), or function doesn't exist.",
-            "solution": "1. Verify function name spelling. 2. Check if function is actually a method inside a class. 3. If it's a method, use REPLACE_METHOD with TARGET_CLASS and TARGET_METHOD. 4. If function doesn't exist, use ADD_FUNCTION mode.",
-            "mode_hint": "Use REPLACE_METHOD if target is inside a class",
+            "solution": "1. Verify function name spelling. 2. Check if function is actually a method inside a class. 3. If it's a method, use PY REPLACE IN METHOD/FUNCTION with TARGET_CLASS and TARGET_METHOD. 4. If the function doesn't exist, use PY_INSERT_NEW.",
+                "mode_hint": "Use PY REPLACE IN METHOD/FUNCTION if the target is inside a class",
         },
         StagingErrorType.INSERT_PATTERN_NOT_FOUND: {
             "description": "The pattern specified in INSERT_AFTER or INSERT_BEFORE was not found in the target.",
             "cause": "Pattern text doesn't match exactly, or target code structure changed.",
-            "solution": "1. Read the current file content. 2. Find the exact text you want to insert after/before. 3. Use a unique substring that exists in the file. 4. Consider using a different insertion strategy (DIFF_INSERT_TARGET with INSERT_AFTER_TARGET).",
+            "solution": "1. Read the current file content. 2. Copy the exact, complete anchor line byte-for-byte (never a truncated header, never a block-opening line unless you intend to insert inside it). 3. Ensure the anchor is unique within the target scope. 4. For Python interior insertion use PY PATCH IN METHOD/FUNCTION; for non-Python use DIFF_INSERT_TARGET with INSERT_AFTER_TARGET.",
             "mode_hint": "Use DIFF_INSERT_TARGET to insert relative to methods/classes by name",
         },
         StagingErrorType.INSERT_AFTER_TARGET_NOT_FOUND: {
@@ -175,9 +189,9 @@ def get_staging_error_guidance(error_type: StagingErrorType) -> dict:
         },
         StagingErrorType.MISSING_TARGET_CLASS: {
             "description": "MODE requires TARGET_CLASS but it was not provided.",
-            "cause": "Instruction specified REPLACE_METHOD or INSERT_CLASS without TARGET_CLASS.",
-            "solution": "1. Add TARGET_CLASS parameter with the class name. 2. If modifying a standalone function, use REPLACE_FUNCTION instead. 3. Verify the class exists in the file.",
-            "mode_hint": "Add TARGET_CLASS or switch to REPLACE_FUNCTION",
+            "cause": "Instruction specified REPLACE_METHOD or INSERT_INTO_CLASS without TARGET_CLASS.",
+            "solution": "1. Add TARGET_CLASS parameter with the class name. 2. If modifying a standalone function, use PY REPLACE CLASS/FUNCTION with TARGET_FUNCTION instead. 3. Verify the class exists in the file.",
+                "mode_hint": "Add TARGET_CLASS or switch to PY REPLACE CLASS/FUNCTION with TARGET_FUNCTION",
         },
         StagingErrorType.MISSING_TARGET_METHOD: {
             "description": "MODE requires TARGET_METHOD but it was not provided.",
@@ -187,21 +201,40 @@ def get_staging_error_guidance(error_type: StagingErrorType) -> dict:
         },
         StagingErrorType.MISSING_TARGET_FUNCTION: {
             "description": "MODE requires TARGET_FUNCTION but it was not provided.",
-            "cause": "Instruction specified REPLACE_FUNCTION without TARGET_FUNCTION.",
+            "cause": "Instruction specified PY REPLACE CLASS/FUNCTION without TARGET_FUNCTION.",
             "solution": "1. Add TARGET_FUNCTION parameter with the function name. 2. Verify the function exists at module level.",
-            "mode_hint": "Add TARGET_FUNCTION parameter",
+            "mode_hint": "Add TARGET_FUNCTION parameter for PY REPLACE CLASS/FUNCTION",
         },
+        
+        StagingErrorType.INVALID_TARGET_SELECTION: {
+            "description": "PY REPLACE CLASS/FUNCTION requires exactly one of TARGET_CLASS or TARGET_FUNCTION.",
+            "cause": "Both targets were provided, or neither was provided.",
+            "solution": "1. To replace a whole class: keep only TARGET_CLASS. 2. To replace a whole module-level function: keep only TARGET_FUNCTION. 3. To replace both, emit two separate CODE_BLOCKs.",
+            "mode_hint": "Exactly one of TARGET_CLASS / TARGET_FUNCTION per PY REPLACE CLASS/FUNCTION block.",
+        },
+
         StagingErrorType.INVALID_MODE: {
             "description": "The specified MODE is not recognized.",
             "cause": "Typo in mode name or using unsupported mode.",
             "solution": (
-                "1. Use one of the valid supported modes. "
+                "1. Use one of the valid supported modes: "
+                "REPLACE_FILE, REPLACE_METHOD, INSERT_INTO_CLASS, "
+                "PY REPLACE CLASS/FUNCTION, PY PATCH IN METHOD/FUNCTION, "
+                "PY REPLACE IN METHOD/FUNCTION, PY_REPLACE_EXISTING, PY_INSERT_NEW, "
+                "DIFF_INSERT, DIFF_REPLACE, DIFF_REPLACE_TARGET, DIFF_INSERT_TARGET. "
                 "2. Check spelling and case. "
                 "3. Pick the MOST TARGETED approach that matches the intent (replacing an entire entity, making a localized change inside it, or adding a new entity) — do NOT default to REPLACE_FILE just because the previous mode was invalid. "
                 "4. REPLACE_FILE should be chosen ONLY when no targeted approach can express the required change, and the REPLACE_FILE precautions MUST be followed."
             ),
-            "mode_hint": "Use the most targeted valid approach (replace entire entity, local change, or add new). REPLACE_FILE is the LAST RESORT only.",
-        },        
+            "mode_hint": (
+                "Valid modes: REPLACE_FILE, REPLACE_METHOD, INSERT_INTO_CLASS, "
+                "PY REPLACE CLASS/FUNCTION, PY PATCH IN METHOD/FUNCTION, "
+                "PY REPLACE IN METHOD/FUNCTION, PY_REPLACE_EXISTING, PY_INSERT_NEW, "
+                "DIFF_INSERT, DIFF_REPLACE, DIFF_REPLACE_TARGET, DIFF_INSERT_TARGET. "
+                "Use the most targeted valid approach (replace entire entity, local change, or add new). "
+                "REPLACE_FILE is the LAST RESORT only."
+            ),
+        },
         
         StagingErrorType.PARSER_UNAVAILABLE: {
             "description": "The code parser is not available to analyze the file structure.",
@@ -234,25 +267,20 @@ def get_staging_error_guidance(error_type: StagingErrorType) -> dict:
             "solution": "1. Verify your code block includes all necessary context. 2. If using REPLACE_FILE, ensure you provided the FULL file content. 3. If using REPLACE_METHOD, ensure you are only replacing that specific method, and context around it is preserved. 4. Use read_file to check exactly what elements exist in the file.",
             "mode_hint": "Ensure your code block is complete and target-specific.",
         },
+        
         StagingErrorType.INVALID_CODE_FORMAT: {
-            "description": "Code block for ADD_NEW_FUNCTION must start with 'def' or 'async def'.",
-            "cause": "Code doesn't start with function definition or has syntax error.",
+            "description": "The CODE_BLOCK payload is malformed: metadata leaked into the code fence, or a new-function block does not start with 'def'/'async def'.",
+            "cause": "FILE/MODE/TARGET_* fields were placed inside the ```python fence, an extra opening fence precedes the metadata, or the code is not a complete function definition.",
             "solution": (
-                "1. Ensure code starts with 'def function_name():' or 'async def function_name():'. "
-                "2. Check for syntax errors. "
-                "3. Provide a complete function definition. "
-                "4. If you intended to add a method to a class, instruct to add a new method to the target class instead of adding a standalone function. "
-                "5. LAST RESORT ONLY — REPLACE_FILE: only if the block cannot be expressed in any targeted mode. Follow REPLACE_FILE precautions if used."
+                "1. Move FILE/MODE/TARGET_*/REPLACE_PATTERN fields OUTSIDE the code fence, before it. "
+                "2. Use exactly one ```python fence per block and close it with a bare ```. "
+                "3. For a standalone function, start the code with 'def name():' or 'async def name():'. "
+                "4. For a new method use INSERT_INTO_CLASS; for other new Python code use PY_INSERT_NEW. "
+                "5. LAST RESORT ONLY — REPLACE_FILE, following its precautions."
             ),
-            "mode_hint": "Ensure the code is a complete function definition starting with 'def' or 'async def'. If it belongs to a class, instruct to add a method. REPLACE_FILE is the LAST RESORT only.",
+            "mode_hint": "Fix the CODE_BLOCK grammar: metadata before the fence, one ```python fence, bare closing ```. REPLACE_FILE is the LAST RESORT only.",
         },        
         
-        StagingErrorType.AMBIGUOUS_REPLACE_PATTERN: {
-            "description": "The REPLACE_PATTERN or INSERT anchor matched more than one location in the file.",
-            "cause": "The pattern text is too short or non-unique — it appears identically two or more times in the file.",
-            "solution": "1. Use read_file to find all occurrences of the pattern. 2. Make the pattern longer and more specific so it matches exactly ONE location. 3. Include surrounding context lines in the pattern (e.g., the preceding or following line) to make it unique.",
-            "mode_hint": "Use a longer, context-specific replace_pattern that uniquely identifies one location.REWRITE FULL METHOD/FUNCTION: Output the entire method/function body with your changes — but you MUST preserve ALL existing code inside. Do not remove any logic, loops, or variables that already work",
-        },
         StagingErrorType.REPLACE_PATTERN_NOT_FOUND: {
             "description": "The pattern specified in REPLACE_PATTERN was not found in the target file (or within the specified TARGET_METHOD/CLASS scope).",
             "cause": "The pattern text does not match any code lines in the search scope. This often happens due to whitespace mismatches or because the pattern includes too many lines.",
@@ -263,7 +291,7 @@ def get_staging_error_guidance(error_type: StagingErrorType) -> dict:
                 "4. TARGETED ALTERNATIVES (prefer these): instruct to replace the ENTIRE target entity (the whole method or function) — this locates the entity structurally by name and does NOT need a textual pattern. "
                 "5. LAST RESORT ONLY — REPLACE_FILE: if every targeted approach has been tried and failed, you may use REPLACE_FILE. In that case you MUST follow the REPLACE_FILE precautions."
             ),
-            "mode_hint": "Use a shorter (1-2 lines) and more accurate REPLACE_PATTERN, or instruct to replace the entire target entity. REPLACE_FILE is the LAST RESORT only.",
+            "mode_hint": "Use PY_REPLACE_EXISTING with a shorter (1-2 lines) and more accurate REPLACE_PATTERN, or PY REPLACE CLASS/FUNCTION to replace the entire target entity. REPLACE_FILE is the LAST RESORT only. NOTE: for Python modes, a wrong REPLACE_PATTERN_LINE is a soft hint — the engine performs an ordinary unique scoped search before failing.",
         },        
         
         StagingErrorType.AMBIGUOUS_REPLACE_PATTERN: {
@@ -311,11 +339,95 @@ def get_staging_error_guidance(error_type: StagingErrorType) -> dict:
             "description": "An unexpected staging error occurred.",
             "cause": "Unknown cause.",
             "solution": "1. Read the error message carefully. 2. Verify file path exists. 3. Check that code syntax is valid. 4. Try a simpler modification mode.",
-            "mode_hint": "Try REPLACE_FILE as fallback",
+            "mode_hint": "Fix the specific cause from the error message; keep the same targeted mode. REPLACE_FILE is the LAST RESORT only.",
         },
     }
     
+    # Additive canonical-vocabulary overlays applied to the freshly-built
+    # local guidance_map immediately before its return. These close the
+    # reported Info gap where PY PATCH IN METHOD/FUNCTION was absent from all
+    # mode_hint/solution text.
+    guidance_map[StagingErrorType.INSERT_PATTERN_NOT_FOUND]["mode_hint"] = (
+        "For non-Python targets, use DIFF_INSERT_TARGET to insert relative to "
+        "methods/classes by name. For Python interior insertion, use "
+        "PY PATCH IN METHOD/FUNCTION with TARGET_METHOD or TARGET_FUNCTION. "
+        "Provide an exact, unique INSERT_AFTER or INSERT_BEFORE anchor copied "
+        "byte-for-byte from <existing_code> — never a truncated header and "
+        "never a line that opens an indented block."
+    )
+    guidance_map[StagingErrorType.MISSING_TARGET_METHOD]["mode_hint"] = (
+        "Add the TARGET_METHOD parameter. For Python interior insertion, use "
+        "PY PATCH IN METHOD/FUNCTION with TARGET_METHOD or TARGET_FUNCTION. "
+        "Verify the method exists in the target class."
+    )
     return guidance_map.get(error_type, guidance_map[StagingErrorType.UNKNOWN])
+
+
+def _render_diff_staging_guidance(guidance: dict) -> dict:
+    """Render frozen non-Python DIFF_* staging feedback from Python-facing guidance.
+
+    The ONLY language-neutral rendering boundary for frozen non-Python
+    ``DIFF_*`` staging feedback. Takes the dict returned by
+    ``get_staging_error_guidance(error_type)``, applies ordered literal
+    substitutions on the four text fields (``description``, ``cause``,
+    ``solution``, ``mode_hint``) so Python-only canonical mode names become
+    the frozen DIFF_* names, and removes the Python soft-hint NOTE sentence
+    entirely.
+
+    The input dict is never mutated; a new dict is returned. All other keys
+    (if present) are copied through unchanged. Non-string values are copied
+    through untouched. ``REPLACE_FILE`` is language-neutral and is never
+    substituted. ``REPLACE_PATTERN`` / ``REPLACE_PATTERN_LINE`` and other
+    metadata field names are preserved. Does not raise for ``None``, missing
+    keys or non-string values.
+    """
+    import re as _re
+
+    if not isinstance(guidance, dict):
+        return {}
+
+    _note_pattern = _re.compile(
+        r"\s*NOTE:\s*for Python modes,\s*a wrong REPLACE_PATTERN_LINE is a soft hint"
+        r"\s*[—–\-]\s*the engine performs an ordinary unique scoped search before failing\.?",
+        _re.IGNORECASE,
+    )
+
+    _substitutions = (
+        ("PY REPLACE CLASS/FUNCTION", "DIFF_REPLACE_TARGET"),
+        ("PY REPLACE IN METHOD/FUNCTION", "DIFF_REPLACE"),
+        ("PY PATCH IN METHOD/FUNCTION", "DIFF_INSERT"),
+        ("PY_REPLACE_EXISTING", "DIFF_REPLACE"),
+        ("PY_INSERT_NEW", "DIFF_INSERT"),
+        ("INSERT_INTO_CLASS", "DIFF_INSERT_TARGET"),
+        ("REPLACE_METHOD", "DIFF_REPLACE_TARGET"),
+        ("REPLACE_CLASS", "DIFF_REPLACE_TARGET"),
+        ("REPLACE_FUNCTION", "DIFF_REPLACE_TARGET"),
+        ("new Python function", "new function"),
+        ("new Python code", "new code"),
+        ("new Python class", "new target entity"),
+        ("Python modes", "DIFF modes"),
+    )
+
+    _text_fields = ("description", "cause", "solution", "mode_hint")
+
+    result: dict = {}
+    for key, value in guidance.items():
+        if key in _text_fields and isinstance(value, str):
+            text = value
+            try:
+                text = _note_pattern.sub("", text)
+            except Exception:
+                pass
+            for old, new in _substitutions:
+                try:
+                    text = text.replace(old, new)
+                except Exception:
+                    continue
+            result[key] = text
+        else:
+            result[key] = value
+    return result
+
 
 def _normalize_staging_error_type(error_type: Any) -> "StagingErrorType":
     """
@@ -565,6 +677,9 @@ class StagingErrorFeedback:
     
     def to_prompt_format(self) -> str:
         guidance = get_staging_error_guidance(self.error_type)
+        _is_diff_feedback = _staging_feedback_is_diff_family(self.mode, self.file_path)
+        if _is_diff_feedback:
+            guidance = _render_diff_staging_guidance(guidance)
         parts = []
         
         # Header
@@ -654,11 +769,50 @@ class StagingErrorFeedback:
             parts.append(f"💡 HINT: {guidance['mode_hint']}")
             parts.append("")
         
-        # MODE CHECK: New section for mode verification
-        parts.append("MODE CHECK:")
-        parts.append("Verify that the correct code insertion mode was applied.")
-        parts.append("Ensure the revised instruction uses the correct mode.")
+        # MODE CHECK: New section for mode verification — conditional per mode.
+        if _is_diff_feedback:
+            parts.append("MODE CHECK:")
+            parts.append(
+                "Non-Python DIFF_* staging treats explicit line hints "
+                "(REPLACE_PATTERN_LINE / REPLACE_PATTERN_LINE_END) as "
+                "authoritative and in-scope. The 'Outside-scope fallback "
+                "skipped' behavior is unchanged: an explicit hint that misses "
+                "the in-scope pattern refuses the change without silently "
+                "editing another function."
+            )
+        else:
+            parts.append("MODE CHECK:")
+            parts.append(
+                "Python blocks MUST use one of the canonical PY-prefixed names "
+                "(PY_REPLACE_EXISTING, PY_INSERT_NEW, PY PATCH IN METHOD/FUNCTION, "
+                "PY REPLACE IN METHOD/FUNCTION, PY REPLACE CLASS/FUNCTION) or the "
+                "frozen REPLACE_FILE / REPLACE_METHOD / INSERT_INTO_CLASS."
+            )
+            parts.append(
+                "Line hints (REPLACE_PATTERN_LINE / REPLACE_PATTERN_LINE_END) are "
+                "NON-authoritative soft hints: if the pinned line does not match, "
+                "the engine performs an ordinary unique scoped search before failing."
+            )
         parts.append("")
+        
+        # === НОВЫЙ БЛОК: SCOPE CONSTRAINT ===
+        parts.append("🎯 SCOPE CONSTRAINT (MANDATORY):")
+        parts.append("  This is a STAGING ERROR — a delivery failure, not a logic failure.")
+        parts.append("  Your analysis MUST be limited strictly to the files and targets")
+        parts.append("  explicitly listed in the STAGING ERROR blocks above.")
+        parts.append("")
+        parts.append("  Rule of thumb:")
+        parts.append("  • Look ONLY at the file(s) named in this error's header.")
+        parts.append("  • Fix ONLY the specific target (class/method/function/pattern)")
+        parts.append("    that failed to stage.")
+        parts.append("  • Do NOT read other files 'for context' unless they directly")
+        parts.append("    define the failing target's parent.")
+        parts.append("  • Do NOT re-analyze the user's original request.")
+        parts.append("  • Do NOT question whether the feature is needed.")
+        parts.append("  • Do NOT expand the scope beyond the failed target.")
+        parts.append("")
+        parts.append("  Your output must contain a revised instruction for THIS target ONLY.")
+        parts.append("")        
         
         # REQUIRED ACTION
         parts.append("REQUIRED ACTION:")
@@ -1601,3 +1755,97 @@ def handle_user_validation_action(
         }
     
     return {"cancelled": False, "error": "Unknown action"}
+
+
+def _staging_feedback_is_diff_family(mode: Optional[str], file_path: Optional[str]) -> bool:
+    """Decide which language family the ACTUALLY APPLIED staging contour belongs to.
+
+    Returns ``True`` when:
+      • the mode is one of the four frozen DIFF names AND the file family is not
+        ``"python"`` (language-neutral guidance),
+      • OR the mode is a known Python-family name AND the file family is
+        ``"non_python"`` (the reported ``.go`` + Python-mode defect).
+
+    Returns ``False`` for:
+      • a DIFF mode on a Python file (so ``.py`` + ``DIFF_REPLACE`` receives the
+        Python soft-hint guidance after the Task-3 correction),
+      • a Python mode on a Python file,
+      • `None` / empty / unknown extensions.
+
+    The mode is normalized with ``normalize_python_mode_name`` via a guarded
+    lazy import so typo/fused variants (``PYREPLACE_EXISTING``,
+    ``PYREPLACEEXISTING``, ``PY REPLACE EXISTING``, ``PY_PATCH_IN_METHOD/FUNCTION``,
+    …) are canonicalized before classification. On any import failure the plain
+    uppercased value is used and the analogue lookup degrades to an empty
+    result; this function never raises.
+    """
+    _diff_modes = {
+        "DIFF_INSERT",
+        "DIFF_REPLACE",
+        "DIFF_REPLACE_TARGET",
+        "DIFF_INSERT_TARGET",
+    }
+    _python_modes = {
+        "REPLACE_METHOD",
+        "INSERT_INTO_CLASS",
+        "PY REPLACE CLASS/FUNCTION",
+        "PY PATCH IN METHOD/FUNCTION",
+        "PY REPLACE IN METHOD/FUNCTION",
+        "PY_REPLACE_EXISTING",
+        "PY_INSERT_NEW",
+    }
+    try:
+        mode_u = (mode or "").strip().upper() if isinstance(mode, str) else ""
+    except Exception:
+        mode_u = ""
+
+    _normalize = None
+    _resolve_analogue = None
+    try:
+        from app.services.file_modifier import (
+            normalize_python_mode_name as _normalize,
+            resolve_python_mode_diff_analogue as _resolve_analogue,
+        )
+    except (ImportError, Exception):
+        _normalize = None
+        _resolve_analogue = None
+
+    if _normalize is not None and mode_u:
+        try:
+            mode_u = _normalize(mode_u)
+        except Exception:
+            pass
+
+    try:
+        if isinstance(file_path, str) and "." in file_path:
+            _suffix = file_path.rsplit(".", 1)[-1].lower()
+        else:
+            _suffix = ""
+        if not _suffix:
+            family = "unknown"
+        elif _suffix in ("py", "pyi"):
+            family = "python"
+        else:
+            family = "non_python"
+    except Exception:
+        family = "unknown"
+
+    if family == "unknown":
+        return False
+
+    if family == "non_python":
+        if mode_u in _python_modes:
+            return True
+        if _resolve_analogue is not None and mode_u:
+            try:
+                if _resolve_analogue(mode_u):
+                    return True
+            except Exception:
+                pass
+
+    if mode_u in _diff_modes and family != "python":
+        return True
+    if mode_u in _python_modes and family == "non_python":
+        return True
+    return False
+

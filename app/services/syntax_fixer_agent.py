@@ -208,6 +208,11 @@ def extract_surrounding_context(
     lang_lower = language.lower()
     lines = file_content.splitlines()
     mode_upper = (mode or "").upper()
+    try:
+        from app.services.file_modifier import normalize_python_mode_name as _normalize_mode
+        mode_upper = _normalize_mode(mode)
+    except ImportError:
+        logger.debug("normalize_python_mode_name unavailable; using .upper()")
     
     # === Classify the mode into a context strategy ===
     INSIDE_MODES = {
@@ -216,17 +221,22 @@ def extract_surrounding_context(
         "INSERT_IN_FUNCTION", "PATCH_FUNCTION",
         "REPLACE_IN_FUNCTION",
         "DIFF_INSERT",
+        "PY PATCH IN METHOD/FUNCTION", "PY REPLACE IN METHOD/FUNCTION",
     }
     REPLACE_MODES = {
         "REPLACE_METHOD", "MODIFY_METHOD",
         "REPLACE_FUNCTION", "MODIFY_FUNCTION",
         "DIFF_REPLACE", "DIFF_REPLACE_TARGET",
+
+        "REPLACE_CLASS",
+        "PY REPLACE CLASS/FUNCTION", "PY_REPLACE_EXISTING",
     }
     INSERT_NEW_MODES = {
         "INSERT_CLASS", "ADD_METHOD",
         "ADD_NEW_FUNCTION", "CREATE_FUNCTION",
         "INSERT_FILE", "ADD_FUNCTION",
         "APPEND_FILE", "APPEND",
+        "PY_INSERT_NEW",
     }
     
     is_inside_mode = mode_upper in INSIDE_MODES

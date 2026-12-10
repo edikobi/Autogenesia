@@ -185,6 +185,152 @@ class GoAdapter(LanguageAdapter):
             logger.warning(f"Could not read {file_path}: {e}")
             return None
 
+
+    # ========================================================================
+    # go.sum SANITIZING (go.sum is toolchain-generated, never hand-authored)
+    # ========================================================================
+    _GO_SUM_CORRUPTION_MARKERS = (
+        "malformed go.sum",
+        "wrong number of fields",
+        "checksum mismatch",
+        "security error",
+        "verifying module",
+        "invalid go.sum",
+    )
+
+    @staticmethod
+    def is_valid_go_sum(content: Optional[str]) -> bool:
+        """
+        Cheap structural validation (no subprocess, no I/O).
+        Line format: <module> <version> h1:<base64 SHA256>.
+        An EMPTY file is a VALID go.sum — tidy/download will fill it.
+        A false 'invalid' verdict is safe: it only triggers regeneration.
+        """
+        if content is None:
+            return False
+        for raw in content.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) != 3:
+                return False
+            module, version, digest = parts
+            if not module or not version.startswith('v'):
+                return False
+            if '/' in version and not version.endswith('/go.mod'):
+                return False
+            if not digest.startswith('h1:') or len(digest) != 47:  # 'h1:' + 44
+                return False
+        return True
+
+    @classmethod
+    def go_sum_looks_corrupt(cls, stderr: Optional[str]) -> bool:
+        """True when compiler/tidy output points at a broken go.sum."""
+        if not stderr:
+            return False
+        low = stderr.lower()
+        return any(m in low for m in cls._GO_SUM_CORRUPTION_MARKERS)
+
+    def _read_disk_go_sum(self) -> Optional[str]:
+        if self.project_root is None:
+            return None
+        try:
+            p = Path(self.project_root) / 'go.sum'
+            if p.exists():
+                return p.read_text(encoding='utf-8')
+        except Exception as e:
+            logger.debug(f"[go.sum] could not read disk copy: {e}")
+        return None
+
+    def _stage_generated(self, rel_path: str, content: str) -> bool:
+        """
+        Stage toolchain-generated content into VFS.
+
+        CRITICAL: VFS.stage_change() auto-marks empty content as DELETE for
+        pre-existing files. The sanitizer must never delete go.sum, so an
+        explicit change_type is always passed. Staged deletions are resurrected.
+        Main thread only — VFS is not thread-safe.
+        """
+        if self.vfs is None:
+            return False
+        try:
+            if self.vfs.read_file(rel_path) == content:
+                return False
+            from app.services.virtual_fs import ChangeType
+            existing = self.vfs.get_change(rel_path)
+            if existing is not None:
+                is_new = existing.original_content is None
+            elif self.project_root is not None:
+                is_new = not (Path(self.project_root) / rel_path).exists()
+            else:
+                is_new = True
+            ct = ChangeType.CREATE if is_new else ChangeType.MODIFY
+            self.vfs.stage_change(rel_path, content, change_type=ct)
+            return True
+        except Exception as e:
+            logger.warning(f"[go.sum] failed to stage {rel_path}: {e}")
+            return False
+
+    def sanitize_go_sum(self) -> bool:
+        """
+        Quietly ensure the go.sum that reaches the commit is usable:
+          * malformed staged content -> valid disk copy, else empty file
+          * staged deletion          -> valid disk copy, else empty file
+          * empty staged content     -> valid non-empty disk copy
+            (this is how the BACKGROUND disk repair gets picked up)
+        Microseconds, no subprocess, never raises, never emits a ValidationIssue.
+        Main thread only.
+        """
+        if self.vfs is None:
+            return False
+        try:
+            change = self.vfs.get_change('go.sum')
+            staged = self.vfs.read_file('go.sum')
+            deleted = bool(change is not None and change.is_deletion)
+            disk = self._read_disk_go_sum()
+
+            if staged is None and not deleted and disk is None:
+                return False  # no go.sum anywhere — nothing to do
+            if (staged is not None and not deleted
+                    and staged.strip() and self.is_valid_go_sum(staged)):
+                return False  # healthy — zero noise
+
+            disk_ok = bool(disk and disk.strip()) and self.is_valid_go_sum(disk)
+            replacement = disk if disk_ok else ''
+            source = 'valid disk copy' if disk_ok else 'empty file (will be regenerated)'
+
+            if not deleted and staged == replacement:
+                return False
+            if self._stage_generated('go.sum', replacement):
+                logger.info(f"[go.sum] sanitized -> {source}")
+                return True
+            return False
+        except Exception as e:
+            logger.debug(f"[go.sum] sanitize skipped: {e}")
+            return False
+
+    def _sync_module_files_to_vfs(self, working_dir: Path, sync_go_mod: bool = True) -> None:
+        """
+        Stage toolchain-generated go.mod/go.sum back into VFS so the repair
+        survives the commit. Writes only when content differs.
+        Never stages a malformed go.sum. Never raises. Main thread only.
+        """
+        if self.vfs is None:
+            return
+        try:
+            if sync_go_mod:
+                p = Path(working_dir) / 'go.mod'
+                if p.exists():
+                    self._stage_generated('go.mod', p.read_text(encoding='utf-8'))
+            p = Path(working_dir) / 'go.sum'
+            if p.exists():
+                content = p.read_text(encoding='utf-8')
+                if self.is_valid_go_sum(content):
+                    self._stage_generated('go.sum', content)
+        except Exception as e:
+            logger.warning(f"Failed to sync go.mod/go.sum to VFS: {e}")
+
     def ensure_go_mod_in_vfs(self) -> bool:
         """
         Ensure a go.mod file exists either in VFS (staged) or on disk.
@@ -672,7 +818,8 @@ class GoAdapter(LanguageAdapter):
 
             # Ensure go.mod exists in VFS before compilation
             if self.vfs is not None:
-                if self.ensure_go_mod_in_vfs():
+                self.sanitize_go_sum()
+                if self.ensure_go_mod_in_vfs():                    
                     logger.debug("go.mod ensured in VFS")
                 else:
                     logger.debug("No go.mod needed or creation skipped")
@@ -816,10 +963,18 @@ class GoAdapter(LanguageAdapter):
                     # AI cannot provide valid hashes, often provides stubs/comments.
                     # We only copy if it exists on DISK, otherwise we let tidy handle it.
                     # ============================================================
+                    
                     if go_sum_path.exists():
-                        # Copy go.sum from disk to temp dir
-                        shutil.copy(str(go_sum_path), str(Path(temp_dir) / 'go.sum'))
-                        logger.debug(f"Copied go.sum from disk to {temp_dir}")
+                        disk_sum_content = None
+                        try:
+                            disk_sum_content = go_sum_path.read_text(encoding='utf-8')
+                        except Exception as e:
+                            logger.debug(f"Could not read disk go.sum: {e}")
+                        if self.is_valid_go_sum(disk_sum_content):
+                            shutil.copy(str(go_sum_path), str(Path(temp_dir) / 'go.sum'))
+                            logger.debug(f"Copied go.sum from disk to {temp_dir}")
+                        else:
+                            logger.info("Disk go.sum is malformed — skipping copy, 'go mod tidy' will regenerate it")                    
                     
                     # ============================================================
                     # PRE-FLIGHT: If go.mod was staged by AI, run tidy IMMEDIATELY
@@ -836,23 +991,28 @@ class GoAdapter(LanguageAdapter):
                             timeout=60,
                             cwd=temp_dir,
                         )
+                        # tidy itself refuses to run on a malformed/mismatched go.sum.
+                        # Drop the broken TEMP copy and retry once — tidy recreates it.
+                        if tidy_result.returncode != 0 and self.go_sum_looks_corrupt(tidy_result.stderr):
+                            logger.info("Pre-flight tidy hit a corrupt go.sum — dropping it and retrying")
+                            try:
+                                (Path(temp_dir) / 'go.sum').unlink(missing_ok=True)
+                            except Exception as e:
+                                logger.debug(f"Could not drop temp go.sum: {e}")
+                            tidy_result = subprocess.run(
+                                [shutil.which('go') or 'go', 'mod', 'tidy'],
+                                capture_output=True,
+                                text=True,
+                                encoding='utf-8',
+                                errors='replace',
+                                timeout=60,
+                                cwd=temp_dir,
+                            )
                         if tidy_result.returncode == 0:
-                            # Sync back BOTH go.mod and go.sum to VFS immediately
-                            if self.vfs is not None:
-                                try:
-                                    temp_go_mod = Path(temp_dir) / 'go.mod'
-                                    if temp_go_mod.exists():
-                                        self.vfs.stage_change('go.mod', temp_go_mod.read_text(encoding='utf-8'))
-                                        logger.debug("Successfully synced pre-flight go.mod back to VFS")
-                                    
-                                    temp_go_sum = Path(temp_dir) / 'go.sum'
-                                    if temp_go_sum.exists():
-                                        self.vfs.stage_change('go.sum', temp_go_sum.read_text(encoding='utf-8'))
-                                        logger.debug("Successfully synced pre-flight go.sum back to VFS")
-                                except Exception as e:
-                                    logger.warning(f"Failed to sync pre-flight go.mod/go.sum: {e}")
+                            self._sync_module_files_to_vfs(Path(temp_dir))
+                            logger.debug("Successfully synced pre-flight go.mod/go.sum back to VFS")
                         else:
-                            logger.warning(f"Pre-flight 'go mod tidy' failed: {tidy_result.stderr}")
+                            logger.warning(f"Pre-flight 'go mod tidy' failed: {tidy_result.stderr}")            
             
                     # Run go mod download if go.mod was copied
                     if go_mod_copied:
@@ -985,14 +1145,22 @@ class GoAdapter(LanguageAdapter):
                 # ================================================================
                 if result.returncode != 0 and result.stderr:
                     err_lower = result.stderr.lower()
-                    if any(p in err_lower for p in [
-                        "missing go.sum entry", 
+                    sum_corrupt = self.go_sum_looks_corrupt(result.stderr)
+                    if sum_corrupt or any(p in err_lower for p in [
+                        "missing go.sum entry",
                         "no required module provides package",
                         "malformed go.sum",
-                        "wrong number of fields"
+                        "wrong number of fields",
                     ]):
                         logger.info("Detected missing dependency or go.sum entry. Attempting auto-healing via 'go mod tidy'...")
-                        
+                        # tidy refuses to run on a malformed/mismatched go.sum:
+                        # drop the broken TEMP copy first, tidy recreates it from scratch.
+                        if sum_corrupt:
+                            try:
+                                (Path(temp_dir) / 'go.sum').unlink(missing_ok=True)
+                                logger.info("Dropped corrupt go.sum before 'go mod tidy'")
+                            except Exception as e:
+                                logger.debug(f"Could not drop temp go.sum: {e}")
                         tidy_result = subprocess.run(
                             [shutil.which('go') or 'go', 'mod', 'tidy'],
                             capture_output=True,
@@ -1002,25 +1170,10 @@ class GoAdapter(LanguageAdapter):
                             timeout=60,
                             cwd=temp_dir,
                         )
-                        
                         if tidy_result.returncode == 0:
                             logger.info("Auto-healing 'go mod tidy' succeeded. Syncing go.mod and go.sum to VFS...")
-                            
-                            # Sync go.mod and go.sum back to VFS if we have VFS
-                            if self.vfs is not None:
-                                try:
-                                    temp_go_mod = Path(temp_dir) / 'go.mod'
-                                    if temp_go_mod.exists():
-                                        self.vfs.stage_change('go.mod', temp_go_mod.read_text(encoding='utf-8'))
-                                    
-                                    temp_go_sum = Path(temp_dir) / 'go.sum'
-                                    if temp_go_sum.exists():
-                                        self.vfs.stage_change('go.sum', temp_go_sum.read_text(encoding='utf-8'))
-                                except Exception as e:
-                                    logger.warning(f"Failed to sync healed go.mod/go.sum to VFS: {e}")
-                            
+                            self._sync_module_files_to_vfs(Path(temp_dir))
                             logger.info("Re-running compilation after auto-healing...")
-                            # Re-run compilation!
                             result = subprocess.run(
                                 [shutil.which('go') or 'go', 'build', './...'],
                                 capture_output=True,
@@ -1035,7 +1188,14 @@ class GoAdapter(LanguageAdapter):
                             else:
                                 logger.warning("Re-compilation failed despite auto-healing.")
                         else:
-                            logger.warning(f"'go mod tidy' auto-healing failed: {tidy_result.stderr}")
+                            logger.warning(f"'go mod tidy' auto-healing failed: {tidy_result.stderr}")        
+            
+                # go.sum is generated: keep VFS in sync with what actually built,
+                # even when no healing was needed. Otherwise a stale staged go.sum
+                # survives the commit and overwrites the good disk file.
+                if result.returncode == 0:
+                    self._sync_module_files_to_vfs(Path(temp_dir), sync_go_mod=False)        
+        
         
                 # Build individual results for the STAGED files only
                 # (these are the files the caller cares about)

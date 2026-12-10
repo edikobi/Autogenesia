@@ -17,6 +17,32 @@ from app.utils.token_counter import TokenCounter
 from app.llm.api_client import call_llm
 from config.settings import cfg
 
+
+from typing import Any
+
+
+def content_to_text(content: Any) -> str:
+    """Return only text portions of OpenAI-style content (str or list of parts).
+
+    Plain strings pass through; a list is concatenated from
+    ``{"type": "text", "text": "..."}`` parts and bare strings. Images
+    (``image_url`` / ``image`` parts) are ignored. Other types yield "".
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = []
+        for part in content:
+            if isinstance(part, str):
+                texts.append(part)
+            elif isinstance(part, dict):
+                if part.get("type") == "text" and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+        return "".join(texts)
+    return ""
+
 logger = logging.getLogger(__name__)
 
 # Константы для управления сжатием
@@ -97,7 +123,7 @@ async def compress_history_if_needed(
         logger.info(f"Compressor: No model specified, using default threshold ({current_threshold} tokens)")
     
     token_counter = TokenCounter()
-    total_tokens = sum(token_counter.count(msg.content) for msg in history)
+    total_tokens = sum(token_counter.count(content_to_text(msg.content)) for msg in history)
     messages_before = len(history)
     
     logger.debug(f"Compressor: History has {total_tokens} tokens, threshold is {current_threshold}")
@@ -126,10 +152,15 @@ async def compress_history_if_needed(
     
     # Обрабатываем сообщения для сжатия
     for msg in to_compress:
-        if msg.role == 'user':
+        _meta = getattr(msg, "metadata", None) or {}
+        _has_image = isinstance(_meta, dict) and bool(_meta.get("image_data_url"))
+        if _has_image:
+            # Image-bearing messages are skipped from compression (like system prompts).
+            compressed_history.append(msg)
+        elif msg.role == 'user':
             compressed_history.append(msg)
         elif msg.role == 'assistant':
-            if _contains_code_block(msg.content):
+            if _contains_code_block(content_to_text(msg.content)):
                 logger.debug(f"Skipping compression for assistant message {msg.id} due to code block")
                 compressed_history.append(msg)
             else:
@@ -145,7 +176,7 @@ async def compress_history_if_needed(
     compressed_history.extend(keep_intact)
     
     # Логируем статистику сжатия
-    compressed_tokens = sum(token_counter.count(msg.content) for msg in compressed_history)
+    compressed_tokens = sum(token_counter.count(content_to_text(msg.content)) for msg in compressed_history)
     logger.info(f"History compressed: {total_tokens} → {compressed_tokens} tokens "
                 f"({compressed_tokens/total_tokens*100:.1f}% of original)")
     
@@ -174,24 +205,25 @@ async def _compress_message(msg: Message, content_type: str) -> Message:
     Returns:
         Сжатое сообщение или оригинальное сообщение в случае ошибки.
     """
+    _plain = content_to_text(msg.content)
     # Проверяем, не сжато ли сообщение уже
-    if msg.content.startswith("[COMPRESSED]"):
+    if _plain.startswith("[COMPRESSED]"):
         return msg
     
     # Не сжимаем сообщения с блоками кода
-    if _contains_code_block(msg.content):
+    if _contains_code_block(_plain):
         return msg
     
     # Не сжимаем короткие сообщения (менее 500 токенов)
     token_counter = TokenCounter()
-    original_tokens = token_counter.count(msg.content)
+    original_tokens = token_counter.count(_plain)
     if original_tokens < 500:
         return msg
     
     try:
         # Форматируем промпт для сжатия с целевым коэффициентом
         target_tokens = int(original_tokens * 0.6)  # Целевое сжатие до 60%
-        prompt = format_compression_prompt(msg.content, content_type)
+        prompt = format_compression_prompt(_plain, content_type)
         
         logger.debug(f"Compressing {content_type} message: {original_tokens} tokens -> target {target_tokens}")
         
@@ -222,7 +254,7 @@ async def _compress_message(msg: Message, content_type: str) -> Message:
         # Если сжатие недостаточное (менее 25% экономии), применяем fallback
         if compression_ratio > 0.75:
             logger.warning(f"Compression insufficient ({compression_ratio:.1%}), applying fallback truncation")
-            compressed_content = "[COMPRESSED] " + msg.content[:target_tokens]
+            compressed_content = "[COMPRESSED] " + _plain[:target_tokens]
         
         # Создаем новое сжатое сообщение
         compressed_msg = Message(
@@ -269,22 +301,23 @@ def prune_irrelevant_context(history: List[Message], current_query: str) -> List
     pruned_tokens = 0
     
     for msg in history:
+        _plain = content_to_text(msg.content)
         # Skip non-tool messages
         if msg.role != "tool":
             pruned_history.append(msg)
             continue
         
         # Skip already processed messages
-        if msg.content.startswith("[COMPRESSED]") or msg.content.startswith("[PRUNED]"):
+        if _plain.startswith("[COMPRESSED]") or _plain.startswith("[PRUNED]"):
             pruned_history.append(msg)
             continue
         
         # Extract file names from tool content
-        content_files = set(re.findall(r'(?:File:|file_path:|filepath:)\s*([^\s\n]+)', msg.content, re.IGNORECASE))
+        content_files = set(re.findall(r'(?:File:|file_path:|filepath:)\s*([^\s\n]+)', _plain, re.IGNORECASE))
         
         # CASE 1: No files mentioned in tool output → PRUNE (not relevant anymore)
         if not content_files:
-            original_tokens = counter.count(msg.content)
+            original_tokens = counter.count(_plain)
             msg.content = "[PRUNED: Tool output was analyzed earlier]"
             msg.tokens = counter.count(msg.content)
             pruned_tokens += original_tokens - msg.tokens
@@ -294,8 +327,8 @@ def prune_irrelevant_context(history: List[Message], current_query: str) -> List
         
         # CASE 2: Files mentioned, but none overlap with current query → PRUNE
         if not content_files.intersection(mentioned_files):
-            original_tokens = counter.count(msg.content)
-            file_list = ", ".join(sorted(content_files)[:3])  # Show first 3 files
+            original_tokens = counter.count(_plain)
+            file_list = ", ".join(sorted(content_files)[:3])
             if len(content_files) > 3:
                 file_list += f" and {len(content_files) - 3} more"
             msg.content = f"[PRUNED: Analyzed {file_list}]"

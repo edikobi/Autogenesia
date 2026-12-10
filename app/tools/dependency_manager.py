@@ -446,10 +446,20 @@ class DependencyManager:
         try:
             # Try to read from VFS (includes staged files)
             vfs_content = self.vfs.read_file(filename)
-            
             if vfs_content is None:
                 # File not in VFS, check disk
                 return file_path.exists()
+
+            # go.sum is toolchain-generated: never propagate a malformed staged copy
+            # to disk (it breaks 'go get' / 'go mod download' / 'go mod tidy').
+            if filename == "go.sum":
+                try:
+                    from app.services.go_adapter import GoAdapter
+                    if not GoAdapter.is_valid_go_sum(vfs_content):
+                        logger.info("[DEPS] Skipping materialization of malformed go.sum from VFS")
+                        return file_path.exists()
+                except Exception:
+                    pass            
             
             # File exists in VFS - check if we need to materialize
             if file_path.exists():
@@ -2150,9 +2160,23 @@ class DependencyManager:
                         )
                     else:
                         logger.warning(f"go mod download failed, trying go mod tidy")
-
-                        # Try go mod tidy
+                        # [go.sum] tidy refuses to run on a malformed/mismatched go.sum.
+                        # Drop the broken disk copy so tidy regenerates it from scratch.
+                        # Disk-only operation — safe to run from the background thread
+                        # (VFS is NOT thread-safe and is never touched here).
                         try:
+                            from app.services.go_adapter import GoAdapter
+                            _sum = self.project_root / "go.sum"
+                            if _sum.exists():
+                                _content = _sum.read_text(encoding='utf-8')
+                                if (not GoAdapter.is_valid_go_sum(_content)
+                                        or GoAdapter.go_sum_looks_corrupt(result.stderr)):
+                                    _sum.unlink(missing_ok=True)
+                                    logger.info("[DEPS] Dropped broken go.sum before 'go mod tidy'")
+                        except Exception as _e:
+                            logger.debug(f"[DEPS] go.sum pre-tidy check skipped: {_e}")
+                        # Try go mod tidy
+                        try:                            
                             tidy_result = subprocess.run(
                                 ['go', 'mod', 'tidy'],
                                 capture_output=True,

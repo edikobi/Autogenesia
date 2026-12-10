@@ -326,7 +326,7 @@ def parse_response_type(response: str) -> tuple[str, Optional[str]]:
     # === 4. Check for code generation directives ===
     directive_patterns = [
         (r'FILE:\s*[`"]?[\w/\\.-]+\.py[`"]?', 'FILE'),
-        (r'MODE:\s*(REPLACE_|INSERT_|APPEND_|PATCH_|CREATE_|MODIFY_)', 'MODE'),
+        (r'MODE:\s*(REPLACE_|INSERT_|APPEND_|PATCH_|CREATE_|MODIFY_|PY_|PY\s|PY[A-Z])', 'MODE'),
         (r'TARGET_CLASS:\s*[`"]?\w+[`"]?', 'TARGET_CLASS'),
         (r'TARGET_METHOD:\s*[`"]?\w+[`"]?', 'TARGET_METHOD'),
         (r'TARGET_FUNCTION:\s*[`"]?\w+[`"]?', 'TARGET_FUNCTION'),
@@ -4470,7 +4470,7 @@ Remember: You can override the validator if you believe the critique is incorrec
                             "Each code change MUST be wrapped in exactly this structure:\n"
                             "```python\n"
                             "FILE: path/to/file.py\n"
-                            "MODE: REPLACE_FILE | REPLACE_METHOD | ADD_METHOD | etc.\n"
+                            "MODE: REPLACE_FILE | REPLACE_METHOD | INSERT_INTO_CLASS | PY REPLACE CLASS/FUNCTION | PY PATCH IN METHOD/FUNCTION | PY REPLACE IN METHOD/FUNCTION | PY_REPLACE_EXISTING | PY_INSERT_NEW\n"
                             "TARGET_CLASS: ClassName  (if applicable)\n"
                             "TARGET_METHOD: method_name  (if applicable)\n"
                             "[your code here]\n"
@@ -4585,6 +4585,8 @@ Remember: You can override the validator if you believe the critique is incorrec
         structural_queue = []
         dependency_queue = []
         broken_contents: dict = {}  # {block_idx: broken_file_content} — only for non-Python DIFF failures
+
+        syntax_failure_origins: dict = {}  # {block_idx: (orig_error_type, orig_message)} — Python syntax failures deferred to Pass 2
         
         from app.services.virtual_fs import ChangeType
         from app.services.file_modifier import classify_staging_error
@@ -4738,6 +4740,20 @@ Remember: You can override the validator if you believe the critique is incorrec
                     err_type = err_type_obj.value
                     is_python = block.file_path.endswith('.py')
                     
+                    if err_type == "syntax_validation_failed" and is_python:
+                        # Python syntax failures are ALSO deferred to Pass 2 (AI Fixer).
+                        # Record the ORIGINAL classification so the terminal branch can
+                        # restore the correct error type when double-fix fails.
+                        raw_errors_str = result.message.split("Errors: ")[-1]
+                        error_details = [e.strip() for e in raw_errors_str.split("; ") if e.strip()]
+                        if not error_details:
+                            error_details = [result.message]
+                        if getattr(result, 'broken_content', None):
+                            broken_contents[block_idx] = result.broken_content
+                        syntax_failure_origins[block_idx] = ("SYNTAX_VALIDATION_FAILED", result.message)
+                        structural_queue.append((block_idx, block, error_details))
+                        print(f"🔧 [STAGING-P1] Block {block_idx+1} Python syntax validation failure. Rolling back and deferring to Pass 2 (AI Fixer)...")
+                        continue
                     if err_type in ["class_not_found", "method_not_found", "function_not_found", "insert_pattern_not_found", "replace_pattern_not_found", "ambiguous_replace_pattern"]:
                         dependency_queue.append((block_idx, block, backup_content, current_change, result.message))                    
                     elif err_type == "syntax_validation_failed" and not is_python:
@@ -4862,6 +4878,19 @@ Remember: You can override the validator if you believe the critique is incorrec
                         last_attempted_snippet = fixed_snippet
 
                     # 4. TERMINAL ROLLBACK TO LAST GOOD STATE IF B FAILS
+
+                    if block_idx in syntax_failure_origins and fixed_snippet is None:
+                        _origin_error_type, _origin_message = syntax_failure_origins[block_idx]
+                        print(f"❌ [PASS 2-ORIGIN] Python-origin block {block_idx+1} failed both models. Terminal rollback with recorded {_origin_error_type}.")
+                        self.vfs.stage_change(block.file_path, last_good_states.get(block.file_path, snapshot_content))
+                        final_errors.append(self._format_staging_error(
+                            block, _origin_error_type,
+                            _origin_message + "\n\nBoth Model A and Model B failed structural validation.",
+                            last_good_states.get(block.file_path, snapshot_content),
+                            ai_fixed_code=last_attempted_snippet,
+                            validation_errors=error_details
+                        ))
+                        continue
                     if fixed_snippet is None:
                         print(f"❌ [PASS 2-B] Model B failed. Rolling back to last stable version of {block.file_path}")
                         self.vfs.stage_change(block.file_path, last_good_states.get(block.file_path, snapshot_content))

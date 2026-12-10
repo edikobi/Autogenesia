@@ -27,14 +27,31 @@ def get_mcp_tool_definitions(role: Optional[str] = None) -> List[Dict[str, Any]]
     even when the MCP subsystem (or the ``mcp`` package) is absent.
     Calling without arguments (``role=None``) returns all tools — backward compatible.
     ``role`` filters servers by their ``target_agents`` scope.
+
+    Each returned tool's description is augmented with a fixed artifact note.
+    Name/parameters are not modified.
     """
+    artifact_note = (
+        "Артефакты (созданные файлы/изображения) сохраняются в "
+        ".ai-agent/mcp_outputs/<server>/; путь возвращается в результате (saved_path)"
+    )
     try:
         from app.mcp.manager import get_mcp_manager
 
-        return get_mcp_manager().list_definitions(role=role)
+        tools = get_mcp_manager().list_definitions(role=role)
+        for tool in tools:
+            try:
+                fn = tool.get("function") or {}
+                desc = fn.get("description", "") or ""
+                if artifact_note not in desc:
+                    fn["description"] = (desc + "\n" + artifact_note).strip()
+            except Exception:
+                continue
+        return tools
     except Exception as exc:
         logger.debug(f"get_mcp_tool_definitions failed: {exc}")
         return []
+
 
 
 

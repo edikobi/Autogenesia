@@ -20,7 +20,7 @@ from app.services.tree_sitter_parser import MultiLanguageParser
 from app.utils.xml_wrapper import XMLWrapper, FileContent
 from app.utils.token_counter import TokenCounter
 from app.utils.file_types import FileTypeDetector
-# ── Добавить импорт в начале файла ────────────────────────────────
+from app.services.python_chunker import SmartPythonChunker
 from app.utils.path_security import is_forbidden_path, get_forbidden_reason
 
 logger = logging.getLogger(__name__)
@@ -263,12 +263,11 @@ def read_code_chunk_tool(file_path: str, chunk_name: str, project_dir: str, inde
     file_type = detector.detect(str(full_path))
     
     try:
-        if file_type == "python":
-            # Use existing SmartPythonChunker for Python files
+        if file_type == "code/python":
+            # Python branch: SmartPythonChunker with tree
             chunker = SmartPythonChunker(TokenCounter())
             tree = chunker.chunk_file_to_tree(str(full_path))
-            
-            # Find chunk by name
+
             def find_chunk(node, target_name):
                 if node.name == target_name:
                     return node
@@ -277,11 +276,12 @@ def read_code_chunk_tool(file_path: str, chunk_name: str, project_dir: str, inde
                     if result:
                         return result
                 return None
-            
+
             chunk = find_chunk(tree, chunk_name)
             if not chunk:
-                return f"<error>Chunk '{chunk_name}' not found in {file_path}. Available: {[c.name for c in tree.children]}</error>"
-            
+                available = [c.name for c in tree.children]
+                return f"<error>Chunk '{chunk_name}' not found in {file_path}. Available: {available}</error>"
+
             return f"""<code_chunk>
 <file>{file_path}</file>
 <chunk_name>{chunk_name}</chunk_name>
@@ -291,42 +291,82 @@ def read_code_chunk_tool(file_path: str, chunk_name: str, project_dir: str, inde
 {chunk.content}
 </content>
 </code_chunk>"""
-        
+
         else:
-            # Use MultiLanguageParser for other supported languages
+            # Non-Python branch: MultiLanguageParser.chunk_source on string content
             parser = MultiLanguageParser()
             language = parser.get_language_for_file(str(full_path))
-            
+
             if not language:
                 return f"<error>Unsupported file type: {file_type}</error>"
-            
-            chunks = parser.chunk_file(str(full_path), language)
-            
-            # Find chunk by name
-            found_chunk = None
-            for chunk in chunks:
-                if chunk.name == chunk_name:
-                    found_chunk = chunk
-                    break
-            
-            if not found_chunk:
-                available = [f"{c.name} ({c.kind})" for c in chunks if c.kind != "imports"]
+
+            try:
+                content = full_path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                content = full_path.read_text(encoding="latin-1")
+
+            chunks = parser.chunk_source(content, language, file_path)
+
+            desired_parent: Optional[str] = None
+            desired_name = chunk_name
+            if "." in chunk_name:
+                parent_part, name_part = chunk_name.rsplit(".", 1)
+                desired_parent = parent_part
+                desired_name = name_part
+
+            def _matches(c) -> bool:
+                if c.name != desired_name:
+                    return False
+                if desired_parent is not None:
+                    return c.parent == desired_parent
+                return True
+
+            matches = [c for c in chunks if _matches(c) and c.kind != "imports"]
+
+            if not matches:
+                available = [
+                    f"{c.name} ({c.kind}, parent={c.parent or '-'}, lines {c.start_line}-{c.end_line})"
+                    for c in chunks if c.kind != "imports"
+                ]
                 return f"<error>Chunk '{chunk_name}' not found in {file_path}. Available: {available}</error>"
-            
+
+            if len(matches) > 1:
+                # Deterministic bare-name precedence (class vs constructor).
+                if "." not in chunk_name:
+                    _class_matches = [c for c in matches if c.kind == "class"]
+                    if len(_class_matches) == 1:
+                        matches = _class_matches
+                if len(matches) > 1:
+                    available = [
+                        f"{c.name} ({c.kind}, parent={c.parent or '-'}, lines {c.start_line}-{c.end_line})"
+                        for c in matches
+                    ]
+                    return f"<error>Ambiguous chunk '{chunk_name}' in {file_path}. Available: {available}</error>"
+
+            found_chunk = matches[0]
+
+            try:
+                token_count = TokenCounter().count(found_chunk.content)
+            except Exception:
+                token_count = found_chunk.tokens
+
+            parent_line = f"\n<parent>{found_chunk.parent}</parent>" if found_chunk.parent else ""
+
             return f"""<code_chunk>
 <file>{file_path}</file>
-<chunk_name>{found_chunk.name}</chunk_name>
+<chunk_name>{found_chunk.name}</chunk_name>{parent_line}
 <kind>{found_chunk.kind}</kind>
 <lines>{found_chunk.start_line}-{found_chunk.end_line}</lines>
-<tokens>{found_chunk.tokens}</tokens>
+<tokens>{token_count}</tokens>
 <content>
 {found_chunk.content}
 </content>
 </code_chunk>"""
-    
+
     except Exception as e:
         logger.error(f"Error reading chunk {chunk_name} from {file_path}: {e}")
         return f"<error>Failed to read chunk: {str(e)}</error>"
+
 
 def _format_error(message: str) -> str:
     """Format error message in XML-like structure"""

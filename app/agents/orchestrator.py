@@ -1569,7 +1569,7 @@ class GeneralChatOrchestrator:
         self,
         user_query: str,
         user_files: List[UserFile],
-        history: List[Dict[str, str]],
+        history: List[Dict[str, Any]],
     ) -> GeneralChatResult:
         """
         Основная функция оркестрации для General Chat.
@@ -1599,7 +1599,17 @@ class GeneralChatOrchestrator:
         
         # Строим сообщения
         messages = [{"role": "system", "content": prompts["system"]}]
-        messages.extend(history)
+        # Single authoritative normalization point for General Chat history,
+        # used by both CLI (main.py) and TUI (pipeline_bridge.py): shape the
+        # history into canonical OpenAI SDK message dicts. Already-normalized
+        # list content survives verbatim; the auxiliary image_data_url key is
+        # never passed to the SDK call.
+        try:
+            from app.history.manager import prepare_prompt_context as _prepare_ctx
+            messages.extend(_prepare_ctx(history, active_model=self.model))
+        except Exception as _prep_err:
+            logger.debug(f"orchestrate_general: prepare_prompt_context failed: {_prep_err}")
+            messages.extend(history)
         messages.append({"role": "user", "content": prompts["user"]})
         
         # Трекинг вызовов инструментов

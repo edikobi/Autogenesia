@@ -75,20 +75,24 @@ READ_CODE_CHUNK_TOOL: Dict[str, Any] = {
     "function": {
         "name": "read_code_chunk",
         "description": (
-            "Read ONLY a specific class or function from a Python file. "
+            "Read ONLY a specific class or function/method from a project source file. "
             "Saves tokens compared to reading the whole file. "
-            "Returns the code of the requested object with minimal context."
+            "Supports Python, JavaScript, TypeScript/TSX, JSX, Go, and Java. "
+            "chunk_name may be a bare 'Name' (class or top-level function) or 'Class.method' "
+            "(or 'Receiver.method' for Go). For overloaded Java/TS methods use 'Class.method'; "
+            "if several overloads share the name, the tool returns a canonical ambiguity error "
+            "listing all candidates as 'Available: name (kind, parent, lines)'."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "Path to the Python file (e.g., 'app/main.py')"
+                    "description": "Path to the source file relative to project root (e.g., 'app/main.py', 'src/app.ts')"
                 },
                 "chunk_name": {
                     "type": "string",
-                    "description": "Name of the class or function to read (e.g., 'User', 'process_data')"
+                    "description": "Name of the class/function/method to read: 'User', 'process_data', 'Class.method', or Go 'Receiver.method'"
                 }
             },
             "required": ["file_path", "chunk_name"]
@@ -384,13 +388,15 @@ FILE_RELATIONS_TOOL: Dict[str, Any] = {
         "name": "show_file_relations",
         "description": (
             "Analyzes and displays all structural relationships of the target file within the project. "
-            "Supported languages: Python, JavaScript/TypeScript, Go, Java. "
+            "Supported languages: Python, JavaScript/TypeScript, Go, Java. Cross-language references are also detected; "
+            "cross-language links are marked cross_language=\"true\" in the returned XML. "
             "Categories include: "
             "- IMPORTS: Files this file depends on (outgoing dependencies). "
             "- IMPORTED BY: Files that depend on this file (incoming usage/impact radius). "
             "- TESTS: Associated test files for verifying the target file. "
             "- SIBLINGS: Other files in the same directory for architectural context. "
-            "Works with the Virtual File System (VFS) and accounts for staged/pending changes. "
+            "element_name/element_type are forwarded and used for element-scoped analysis. "
+            "Works with and without the Virtual File System (VFS); staged/pending changes are accounted for when VFS is available. "
             "Use this tool to understand the role of a file in the project architecture and evaluate the impact of changes."
         ),
         "parameters": {

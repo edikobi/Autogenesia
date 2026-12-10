@@ -157,15 +157,29 @@ def _build_feedback_handling_block() -> str:
     parts.append("")
     
 
+# === В _build_feedback_handling_block(), ЗАМЕНИТЬ существующий блок Staging Errors ===
+# Найти этот блок (начинается с "STAGING ERRORS (Target Not Found)") и заменить целиком:
+
     # Staging Errors
     parts.append("┌" + "─" * 58 + "┐")
-    parts.append("│ STAGING ERRORS (Target Not Found)                        │")
+    parts.append("│ STAGING ERRORS (Target / Pattern Not Found or Ambiguous) │")
     parts.append("├" + "─" * 58 + "┤")
     parts.append("│ Authority: ABSOLUTE — The file modification failed.      │")
     parts.append("│                                                          │")
+    parts.append("│ 🎯 THINKING MODE: SURGICAL FIX (NOT investigation)       │")
+    parts.append("│                                                          │")
+    parts.append("│ SCOPE DISCIPLINE — CRITICAL:                             │")
+    parts.append("│ • Analyze ONLY the file and target named in this error   │")
+    parts.append("│ • Do NOT read unrelated files 'for context'              │")
+    parts.append("│ • Do NOT re-investigate overall architecture             │")
+    parts.append("│ • Do NOT question the task itself — the task is valid,   │")
+    parts.append("│   only the INSTRUCTION DELIVERY failed                   │")
+    parts.append("│ • Your revised instruction must target the SAME file,    │")
+    parts.append("│   SAME entity — just with corrected targeting/syntax     │")
+    parts.append("│                                                          │")
     parts.append("│ DIAGNOSIS:                                               │")
-    parts.append("│ The instruction tried to attach code to a location that  │")
-    parts.append("│ doesn't exist in the current file version.               │")
+    parts.append("│ The instruction tried to attach code to a target or      │")
+    parts.append("│ pattern that is missing or not unique in the file.       │")    
     parts.append("│                                                          │")
     parts.append("│ SOLUTION PATH:                                           │")
     parts.append("│ 1. Re-read the file content provided in context.         │")
