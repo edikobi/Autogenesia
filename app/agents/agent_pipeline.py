@@ -4215,31 +4215,10 @@ Remember: You can override the validator if you believe the critique is incorrec
 
                 self._tester_agent = agent
 
-                # === Monkey-patch: перехватываем execute без изменения исходного класса ===
-                from app.tools.tester_tool_executor import TesterToolExecutor
-                _original_execute = TesterToolExecutor.execute
-
-                def _streaming_execute(executor_self, tool_name, arguments):
-                    result = _original_execute(executor_self, tool_name, arguments)
-                    if on_tool_call:
-                        success = not result.startswith("<!-- ERROR")
-                        try:
-                            on_tool_call(tool_name, arguments, result[:200], success)
-                        except Exception:
-                            pass
-                    return result
-
-                TesterToolExecutor.execute = _streaming_execute
-                # =========================================================================
-
-                try:
-                    report = await agent.run()
-                    self._tester_report = report
-                    return report
-                finally:
-                    # Возвращаем оригинальный метод, чтобы не ломать ask_followup
-                    TesterToolExecutor.execute = _original_execute
-
+                # === Monkey-patch: перехватываем execute без изменения исходного класса === Хаха, больше нет, надеюсь не ебнут
+                report = await agent.run()
+                self._tester_report = report
+                return report
 
             except Exception as e:
                 logger.error(f"run_tester failed: {e}", exc_info=True)

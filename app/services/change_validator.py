@@ -2995,9 +2995,11 @@ def _is_missing_dependency_diagnostic(stderr) -> bool:
             for specifier in specifiers:
                 if not specifier:
                     continue
-                if specifier.startswith(('.', '/', '\\')):
+                if specifier.startswith(('.', '/', '\\', '@/', '~/', '#')):
                     return False
                 if re.match(r'^[a-zA-Z]:[\\/]', specifier):
+                    return False
+                if '/' not in specifier and ':' in specifier:
                     return False
 
     return True

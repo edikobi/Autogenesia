@@ -7592,6 +7592,8 @@ class FileModifier:
         pattern: str,
         line_number: int,
         line_end: Optional[int] = None,
+        # Радиус тут, а именно насколько смещается
+        radius: int = 5,
     ) -> Optional[Tuple[int, int]]:
         """
         АДДИТИВНЫЙ поиск-фолбэк для промахнувшегося line-hint в DIFF-режимах.
@@ -7633,7 +7635,6 @@ class FileModifier:
         if pattern is None or not lines:
             return None
 
-        radius = 3
         hint_start = line_number - 1
         file_end = len(lines)
 

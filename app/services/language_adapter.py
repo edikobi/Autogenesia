@@ -141,8 +141,11 @@ class AdapterManager:
         '.js': 'javascript',
         '.jsx': 'jsx',
         '.mjs': 'javascript',
+        '.cjs': 'javascript',
         '.ts': 'typescript',
         '.tsx': 'tsx',
+        '.mts': 'typescript',
+        '.cts': 'typescript',
         '.go': 'go',
         '.java': 'java',
     }

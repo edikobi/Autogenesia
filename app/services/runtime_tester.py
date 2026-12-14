@@ -1686,8 +1686,8 @@ except Exception as e:
         summary.analysis = analysis
         
         # Define supported non-Python extensions
-        non_python_extensions = {'.js', '.jsx', '.mjs', '.ts', '.tsx', '.go', '.java'}
-        
+        non_python_extensions = {'.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts', '.go', '.java'}
+                
         # Group files by type
         for file_path in files:
             # Determine file type

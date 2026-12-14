@@ -296,12 +296,13 @@ class VirtualFileSystem:
         
         # Auto-determine change type
         if change_type is None:
+            # Пустой файл — легитимный файл, а не удаление.
+            # Удаление задаётся только явно через stage_deletion().
             if original_content is None:
                 change_type = ChangeType.CREATE
-            elif not new_content.strip():
-                change_type = ChangeType.DELETE
             else:
-                change_type = ChangeType.MODIFY        
+                change_type = ChangeType.MODIFY       
+       
         
         # Create PendingChange
         change = PendingChange(

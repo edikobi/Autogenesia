@@ -125,6 +125,75 @@ class TesterAgent:
                     project_dir, project_index, vfs, self._test_workspace_dir, project_python_path
                 )
         self._max_iterations = 105
+        
+    _DIAG_FILE = os.path.abspath("tester_dup_diag.txt")
+
+    def _diag_write(self, obj: Dict[str, Any]) -> None:
+        try:
+            from datetime import datetime
+            payload = dict(obj)
+            payload["ts"] = datetime.now().isoformat(timespec="seconds")
+            line = json.dumps(payload, ensure_ascii=False, default=str)
+            with open(self._DIAG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+    def _diag_args_fp(self, value: Any) -> str:
+        try:
+            import hashlib
+            payload = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+        except Exception:
+            payload = repr(value)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    def _diag_dump_messages(self, messages: List[Dict], phase: str) -> None:
+        try:
+            from collections import Counter
+
+            roles = Counter(msg.get("role") for msg in messages)
+
+            tool_ids = [
+                msg.get("tool_call_id")
+                for msg in messages
+                if msg.get("role") == "tool"
+            ]
+            dup_tool_ids = {
+                k: v for k, v in Counter(tool_ids).items() if k and v > 1
+            }
+
+            assistant_calls = []
+            for msg in messages:
+                if msg.get("role") != "assistant" or not msg.get("tool_calls"):
+                    continue
+
+                for tc in msg["tool_calls"]:
+                    if not isinstance(tc, dict):
+                        continue
+
+                    func = tc.get("function") or {}
+                    assistant_calls.append(
+                        f"{tc.get('id')}:"
+                        f"{func.get('name')}:"
+                        f"{self._diag_args_fp(func.get('arguments') or {})}"
+                    )
+
+            dup_assistant_calls = {
+                k: v for k, v in Counter(assistant_calls).items() if v > 1
+            }
+
+            self._diag_write({
+                "event": "messages_summary",
+                "phase": phase,
+                "messages_len": len(messages),
+                "roles": dict(roles),
+                "tool_messages": len(tool_ids),
+                "dup_tool_call_ids": dup_tool_ids,
+                "dup_assistant_tool_calls": dup_assistant_calls,
+            })
+        except Exception:
+            pass        
+        
 
     async def run(self) -> TesterReport:
         """
@@ -276,7 +345,25 @@ class TesterAgent:
 
         max_tester_iterations = self._max_iterations
         iteration = 0
-        while True:
+
+        try:
+            open(self._DIAG_FILE, "w", encoding="utf-8").close()
+        except Exception:
+            pass
+
+        print(f"[TOOL-DUP-DIAG] writing to {self._DIAG_FILE}", flush=True)
+
+        self._diag_write({
+            "event": "run_start",
+            "diag_file": self._DIAG_FILE,
+            "model": self._model,
+            "provider": self._model_provider,
+            "messages_len": len(messages),
+        })
+        self._diag_dump_messages(messages, "start")
+
+        while True:            
+            
             if iteration >= max_tester_iterations:
                 # === LIMIT-RECOVERY HOOK (tester iteration exhaustion) ===
                 try:
@@ -357,9 +444,72 @@ class TesterAgent:
             # nh
             content = response.get("content", "") or ""
             tool_calls = response.get("tool_calls") or []
-            reasoning_content = response.get("reasoning_content")
+
+            self._diag_write({
+                "event": "llm_response",
+                "iter": iteration,
+                "messages_len": len(messages),
+                "content_len": len(content),
+                "tool_calls_count": len(tool_calls),
+                "tool_calls": [
+                    {
+                        "id": tc.get("id") if isinstance(tc, dict) else None,
+                        "name": (
+                            (tc.get("function") or {}).get("name")
+                            if isinstance(tc, dict)
+                            else None
+                        ),
+                        "args_fp": (
+                            self._diag_args_fp(
+                                (tc.get("function") or {}).get("arguments") or {}
+                            )
+                            if isinstance(tc, dict)
+                            else None
+                        ),
+                    }
+                    for tc in tool_calls
+                ],
+            })
+
+            reasoning_content = response.get("reasoning_content")            
             thought_signature = response.get("thought_signature")
             reasoning_details = response.get("reasoning_details")
+
+            # === DEDUP tool_calls: by id, then by (name, canonical args) ===
+            import hashlib as _hashlib
+            _seen_ids = set()
+            _seen_payload = set()
+            _deduped_tcs = []
+            for _tc in tool_calls:
+                if not isinstance(_tc, dict):
+                    continue
+                _tid = _tc.get("id")
+                _func = _tc.get("function") if isinstance(_tc.get("function"), dict) else {}
+                _name = _func.get("name", "") or _tc.get("name") or ""
+                _raw_args = _func.get("arguments", _tc.get("arguments", "{}"))
+                try:
+                    _args = json.loads(_raw_args) if isinstance(_raw_args, str) else _raw_args
+                except Exception:
+                    _args = {}
+                _payload = _name + "|" + _hashlib.sha256(
+                    json.dumps(_args, sort_keys=True, ensure_ascii=False).encode()
+                ).hexdigest()
+                if _tid and _tid in _seen_ids:
+                    logger.warning(f"TesterAgent: drop duplicate id={_tid!r} name={_name!r}")
+                    continue
+                if _payload in _seen_payload:
+                    logger.warning(f"TesterAgent: drop same-payload name={_name!r} id={_tid!r}")
+                    continue
+                if _tid:
+                    _seen_ids.add(_tid)
+                _seen_payload.add(_payload)
+                _deduped_tcs.append(_tc)
+            if len(_deduped_tcs) != len(tool_calls):
+                logger.warning(
+                    f"TesterAgent: dedup tool_calls {len(tool_calls)} -> {len(_deduped_tcs)}"
+                )
+            tool_calls = _deduped_tcs
+            # === END DEDUP ===
 
             if not tool_calls:
                 final_content = content
@@ -418,12 +568,21 @@ class TesterAgent:
             # Сохраняем нативные рассуждения для round-trip (как в Оркестраторе)
             if reasoning_content:
                 messages[-1]["reasoning_content"] = reasoning_content
-            if thought_signature:
+
+            # Сигнатура уже лежит внутри tool_calls[i].extra_content.google —
+            # api_client._parse_response извлёк её именно оттуда.
+            # Не кладём вторую копию рядом с оригиналом.
+            _sig_in_tool_calls = any(
+                ((tc.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                for tc in assistant_tool_calls
+            )
+            if thought_signature and not _sig_in_tool_calls:
                 messages[-1]["thought_signature"] = thought_signature
-            if reasoning_details:
+            if reasoning_details and not _sig_in_tool_calls:
                 messages[-1]["reasoning_details"] = reasoning_details
 
             for name, args, tc_id in executable_tool_calls:
+                _exec_failed = False
                 try:
                     result = await asyncio.to_thread(
                         self._tool_executor.execute,
@@ -432,12 +591,24 @@ class TesterAgent:
                     )
                 except Exception as e:
                     result = f"Tool error: {e}"
+                    _exec_failed = True
                     logger.warning(f"Tool execution error for {name}: {e}")
+
+                self._diag_write({
+                    "event": "tool_exec",
+                    "iter": iteration,
+                    "name": name,
+                    "tool_call_id": tc_id,
+                    "args_fp": self._diag_args_fp(args),
+                    "result_len": len(result),
+                    "result_fp": self._diag_args_fp(result[:10000]),
+                })
 
                 if self._on_tool_call is not None:
                     try:
-                        success = not result.startswith("<!-- ERROR")
-                        self._on_tool_call(name, args, result[:500], success)
+                        success = (not _exec_failed) and not result.startswith("<!-- ERROR")
+                        self._on_tool_call(name, args, result[:500], success)                    
+                    
                     except Exception as cb_err:
                         logger.warning(f"Tool call callback error for {name}: {cb_err}")
 
@@ -447,7 +618,9 @@ class TesterAgent:
                     "name": name,
                     "content": result,
                 })
-
+        
+        self._diag_dump_messages(messages, "after_tool_loop")
+        
         # мерка1
         if not final_content or not final_content.strip():
             messages.append({
@@ -479,9 +652,9 @@ class TesterAgent:
                 "Tester agent failed to produce a report."
             )
 
+        self._diag_dump_messages(messages, "before_return")
         return self._extract_final_report(final_content)     
      
-        
     async def ask_followup(self, user_question: str) -> dict:
         """Handle a follow-up question from the user after the initial test report.
 
@@ -622,6 +795,39 @@ class TesterAgent:
         content = response.get("content", "") or ""
         tool_calls = response.get("tool_calls") or []
 
+        # === DEDUP tool_calls: by id, then by (name, canonical args) ===
+        import hashlib as _hashlib
+        _seen_ids = set()
+        _seen_payload = set()
+        _deduped_tcs = []
+        for _tc in tool_calls:
+            if not isinstance(_tc, dict):
+                continue
+            _tid = _tc.get("id")
+            _func = _tc.get("function") if isinstance(_tc.get("function"), dict) else {}
+            _name = _func.get("name", "") or _tc.get("name") or ""
+            _raw_args = _func.get("arguments", _tc.get("arguments", "{}"))
+            try:
+                _args = json.loads(_raw_args) if isinstance(_raw_args, str) else _raw_args
+            except Exception:
+                _args = {}
+            _payload = _name + "|" + _hashlib.sha256(
+                json.dumps(_args, sort_keys=True, ensure_ascii=False).encode()
+            ).hexdigest()
+            if _tid and _tid in _seen_ids:
+                logger.warning(f"TesterAgent.followup: drop duplicate id={_tid!r}")
+                continue
+            if _payload in _seen_payload:
+                logger.warning(f"TesterAgent.followup: drop same-payload name={_name!r}")
+                continue
+            if _tid:
+                _seen_ids.add(_tid)
+            _seen_payload.add(_payload)
+            _deduped_tcs.append(_tc)
+        tool_calls = _deduped_tcs
+        # === END DEDUP ===
+
+
         # Tool execution loop (up to 6 iterations)
         for _iteration in range(6):
             if not tool_calls:
@@ -677,6 +883,7 @@ class TesterAgent:
             })
 
             for name, args, tc_id in executable_tool_calls:
+                _exec_failed = False
                 try:
                     result = await asyncio.to_thread(
                         self._tool_executor.execute,
@@ -685,11 +892,12 @@ class TesterAgent:
                     )
                 except Exception as e:
                     result = f"Tool error: {e}"
+                    _exec_failed = True
                     logger.warning(f"Tool execution error in followup for {name}: {e}")
 
                 if self._on_tool_call is not None:
                     try:
-                        success = not result.startswith("<!-- ERROR")
+                        success = (not _exec_failed) and not result.startswith("<!-- ERROR")
                         self._on_tool_call(name, args, result[:500], success)
                     except Exception as cb_err:
                         logger.warning(f"Tool call callback error in followup for {name}: {cb_err}")
@@ -713,6 +921,37 @@ class TesterAgent:
                 )
                 content = response.get("content", "") or ""
                 tool_calls = response.get("tool_calls") or []
+
+                # === DEDUP tool_calls (cycle iterations >= 2) ===
+                _seen_ids = set()
+                _seen_payload = set()
+                _deduped_tcs = []
+                for _tc in tool_calls:
+                    if not isinstance(_tc, dict):
+                        continue
+                    _tid = _tc.get("id")
+                    _func = _tc.get("function") if isinstance(_tc.get("function"), dict) else {}
+                    _name = _func.get("name", "") or _tc.get("name") or ""
+                    _raw_args = _func.get("arguments", _tc.get("arguments", "{}"))
+                    try:
+                        _args = json.loads(_raw_args) if isinstance(_raw_args, str) else _raw_args
+                    except Exception:
+                        _args = {}
+                    _payload = _name + "|" + _hashlib.sha256(
+                        json.dumps(_args, sort_keys=True, ensure_ascii=False).encode()
+                    ).hexdigest()
+                    if _tid and _tid in _seen_ids:
+                        logger.warning(f"TesterAgent.followup loop: drop duplicate id={_tid!r}")
+                        continue
+                    if _payload in _seen_payload:
+                        logger.warning(f"TesterAgent.followup loop: drop same-payload name={_name!r}")
+                        continue
+                    if _tid:
+                        _seen_ids.add(_tid)
+                    _seen_payload.add(_payload)
+                    _deduped_tcs.append(_tc)
+                tool_calls = _deduped_tcs
+                # === END DEDUP ===
             except ServerOverloadError as e:
                 logger.warning(f"ask_followup tool loop: Server overload (5xx). Retrying in 5s... ({e})")
                 await asyncio.sleep(5.0)
@@ -720,7 +959,7 @@ class TesterAgent:
             except Exception as e:
                 logger.error(f"ask_followup LLM call error in tool loop: {e}", exc_info=True)
                 break
-
+            
         # Last resort: ask for a final text answer WITHOUT permanently
         # polluting the persistent message history with a stale
         # "stop using tools" prompt. The temp-copy approach keeps this

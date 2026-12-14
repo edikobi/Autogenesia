@@ -25,6 +25,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+JS_TS_SOURCE_EXTS = ('.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts')
+JS_TS_SKIP_DIRS = {'node_modules', 'dist', 'build', 'coverage', 'out', '.git'}
+
+
+def _is_ts_source(name: str) -> bool:
+    return str(name).endswith(JS_TS_SOURCE_EXTS)
+
+
+def _is_skipped_rel(rel: str) -> bool:
+    return any(
+        p.startswith('.') or p in JS_TS_SKIP_DIRS
+        for p in Path(str(rel).replace('\\', '/')).parts
+    )
+
+
 class JsTsAdapter(LanguageAdapter):
     """Adapter for JavaScript and TypeScript files."""
     
@@ -786,9 +801,8 @@ class JsTsAdapter(LanguageAdapter):
                     }
 
                 # [НОВОЕ] Перехватываем .tsx и .jsx файлы для отдельной проверки
-                is_react_batch = any(fp.endswith(('.tsx', '.jsx')) for _, fp in files)
-                if is_react_batch:
-                    return self._compile_react_files(files, project_root)
+                # Единый путь для всего JS/TS-семейства: .ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs
+                return self._compile_js_ts_unified(files, project_root)
 
                 effective_root = project_root or self.project_root
                 temp_dir = None
@@ -1501,329 +1515,364 @@ class JsTsAdapter(LanguageAdapter):
         except Exception:
             return False
 
-    def _compile_react_files(self, files: List[Tuple[str, str]], project_root: Optional[Path] = None) -> Dict:
+
+    def _mirror_project_for_ts(self, effective_root: Optional[Path], temp_dir: str) -> List[str]:
+        """Полное зеркало проекта + VFS-оверлей. Копируются ВСЕ файлы, а не только код.
+
+        Это убирает ложные TS2307 на .cts/.mts/.cjs/.mjs, .json (resolveJsonModule),
+        css/svg-импорты, а также ломает не резолв package.json exports/type и
+        tsconfig extends-цепочки.
         """
-        Специальная проверка для .tsx и .jsx файлов.
-        Запускает tsc --noEmit через реальный node с линкованным node_modules.
-        """
-        effective_root = project_root or self.project_root
-        temp_dir = None
+        written: List[str] = []
+        seen: set = set()
+        root = Path(effective_root) if effective_root else None
 
-        # Если в проекте нет node_modules, tsc выдаст TS2307 на все пакеты.
-        node_modules_src = Path(effective_root) / 'node_modules' if effective_root else None
-        if not node_modules_src or not node_modules_src.exists():
-            logger.warning("RUNTIME/TSX: node_modules not found in project root. Skipping React type check.")
-            _env_msg = 'node_modules not found. Run npm install first.'
-            return {
-                'success': False,
-                'results': [{'file_path': fp, 'success': False, 'stderr': _env_msg, 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
-                'stderr': 'node_modules not found in project root.',
-                'stdout': '',
-                'exit_code': -1,
-                'error_kind': 'environment',
-            }
-
-        try:
-            temp_dir = tempfile.mkdtemp(prefix='react_check_')
-
-            # 1. Линкуем node_modules (junction на Windows, symlink на POSIX)
-            if not self._link_node_modules(temp_dir, effective_root):
-                _env_msg = 'Failed to link node_modules'
-                return {
-                    'success': False,
-                    'results': [{'file_path': fp, 'success': False, 'stderr': _env_msg, 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
-                    'stderr': _env_msg,
-                    'stdout': '',
-                    'exit_code': -1,
-                    'error_kind': 'environment',
-                }
-
-            # 2. Копируем все JS/TS/React файлы проекта + staged-only files
-            staged_files_map = {fp.replace('\\', '/'): code for code, fp in files}
-            written_rel_paths: List[str] = []
-
-            if effective_root and Path(effective_root).exists():
-                for source_file in Path(effective_root).rglob('*'):
-                    if source_file.suffix not in ('.js', '.jsx', '.ts', '.tsx'):
-                        continue
+        if root and root.exists():
+            for src in root.rglob('*'):
+                if not src.is_file():
+                    continue
+                try:
+                    rel = src.relative_to(root)
+                except ValueError:
+                    continue
+                rel_str = str(rel).replace('\\', '/')
+                if _is_skipped_rel(rel_str):
+                    continue
+                content = None
+                if self.vfs is not None:
+                    content = self.vfs.read_file(rel_str)   # staged deletion -> None
+                if content is None:
                     try:
-                        rel_path = source_file.relative_to(effective_root)
-                        rel_path_str = str(rel_path).replace('\\', '/')
-                        parts = rel_path.parts
-                        if any(p.startswith('.') or p in ('node_modules', 'dist', 'build', 'coverage') for p in parts):
-                            continue
-
-                        if rel_path_str in staged_files_map:
-                            content = staged_files_map[rel_path_str]
-                        else:
-                            content = self._read_file_content(source_file, rel_path_str)
-
-                        if content is None:
-                            continue
-
-                        temp_file = Path(temp_dir) / rel_path
-                        temp_file.parent.mkdir(parents=True, exist_ok=True)
-                        temp_file.write_text(content, encoding='utf-8')
-                        written_rel_paths.append(rel_path_str)
+                        content = src.read_text(encoding='utf-8', errors='replace')
                     except Exception:
                         continue
+                try:
+                    dst = Path(temp_dir) / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_text(content, encoding='utf-8')
+                except Exception:
+                    continue
+                seen.add(rel_str)
+                if _is_ts_source(rel_str):
+                    written.append(rel_str)
 
-            # 2b. Write staged files that don't exist on disk yet
-            fp_to_rel: Dict[str, str] = {}
+        if self.vfs is not None:
+            try:
+                staged = self.vfs.get_staged_files()
+            except Exception:
+                staged = []
+            for rel_str in staged:
+                rel_str = str(rel_str).replace('\\', '/')
+                if rel_str in seen or _is_skipped_rel(rel_str):
+                    continue
+                content = self.vfs.read_file(rel_str)
+                if content is None:
+                    continue
+                try:
+                    dst = Path(temp_dir) / rel_str
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_text(content, encoding='utf-8')
+                except Exception:
+                    continue
+                seen.add(rel_str)
+                if _is_ts_source(rel_str):
+                    written.append(rel_str)
+        return written
+
+    def _link_available_node_modules(self, effective_root: Optional[Path], temp_dir: str) -> None:
+        """Линкует node_modules и корня, и вложенных workspace (frontend/, packages/*)."""
+        if not effective_root:
+            return
+        root = Path(effective_root)
+        candidates = [root]
+        try:
+            for child in root.iterdir():
+                if child.is_dir() and not child.name.startswith('.') and child.name not in JS_TS_SKIP_DIRS:
+                    candidates.append(child)
+                    for grand in child.iterdir():
+                        if grand.is_dir() and not grand.name.startswith('.') and grand.name not in JS_TS_SKIP_DIRS:
+                            candidates.append(grand)
+        except Exception:
+            pass
+        for base in candidates:
+            nm = base / 'node_modules'
+            try:
+                if not nm.is_dir():
+                    continue
+                rel = base.relative_to(root)
+            except Exception:
+                continue
+            dst_root = Path(temp_dir) / rel
+            try:
+                dst_root.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                continue
+            if (dst_root / 'node_modules').exists():
+                continue
+            try:
+                self._link_node_modules(str(dst_root), base)
+            except Exception as e:
+                logger.debug(f"node_modules link skipped for {base}: {e}")
+
+    def _find_tsc_for_workspace(self, temp_dir: str, cfg_root: Path,
+                                effective_root: Optional[Path]) -> Optional[List[str]]:
+        """Ищет tsc.js в workspace и выше, затем глобально."""
+        candidates: List[Path] = []
+        try:
+            cur = Path(cfg_root)
+            stop = Path(effective_root) if effective_root else None
+            for _ in range(8):
+                candidates.append(cur / 'node_modules' / 'typescript' / 'lib' / 'tsc.js')
+                if stop is not None and cur == stop:
+                    break
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+        except Exception:
+            pass
+        node_exe = shutil.which('node')
+        for cand in candidates:
+            try:
+                if cand.is_file() and node_exe:
+                    return [node_exe, str(cand)]
+            except Exception:
+                continue
+        return self._resolve_tsc_invocation(temp_dir)
+
+    def _compile_js_ts_unified(self, files: List[Tuple[str, str]],
+                               project_root: Optional[Path] = None) -> Dict:
+        """Единая проверка всего JS/TS-семейства.
+
+        Конфиг проекта НЕ переписывается (кроме noEmit/skipLibCheck/pretty):
+        baseUrl, paths, include, exclude, jsx, allowJs остаются как в проекте.
+        diagnostics атрибутируются по реальному пути; всё найденное = ошибка.
+        """
+        if not files:
+            return {'success': True, 'results': [], 'stderr': '', 'stdout': '', 'exit_code': 0}
+
+        effective_root = Path(project_root or self.project_root) if (project_root or self.project_root) else None
+        temp_dir = tempfile.mkdtemp(prefix='js_ts_unified_')
+        try:
+            written = self._mirror_project_for_ts(effective_root, temp_dir)
+
+            req_rel: Dict[str, str] = {}
             for code, fp in files:
                 rel = None
                 if effective_root:
                     try:
-                        rel = Path(fp).resolve().relative_to(Path(effective_root).resolve())
+                        rel = Path(fp).resolve().relative_to(effective_root.resolve())
                     except Exception:
                         rel = None
                 if rel is None:
                     rel = self._normalize_path_for_temp(code, fp, effective_root, [f for _, f in files])
                 rel_str = str(rel).replace('\\', '/')
-                fp_to_rel[fp] = rel_str
-                target = Path(temp_dir) / rel
-                if not target.exists():
+                req_rel[rel_str] = fp
+                dst = Path(temp_dir) / rel_str
+                if not dst.exists():
                     try:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_text(code, encoding='utf-8')
-                        written_rel_paths.append(rel_str)
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_text(code, encoding='utf-8')
+                    except Exception:
+                        pass
+                if _is_ts_source(rel_str) and rel_str not in written:
+                    written.append(rel_str)
+
+            if not written:
+                return {'success': True,
+                        'results': [{'file_path': fp, 'success': True, 'stderr': '', 'stdout': '', 'exit_code': 0}
+                                    for _, fp in files],
+                        'stderr': '', 'stdout': '', 'exit_code': 0}
+
+            self._link_available_node_modules(effective_root, temp_dir)
+
+            # --- workspace discovery: собственный tsconfig проекта ---
+            cfg_rels: List[str] = []
+            if effective_root and effective_root.exists():
+                for p in effective_root.rglob('*'):
+                    if not p.is_file():
+                        continue
+                    n = p.name.lower()
+                    if not (n.startswith('tsconfig') and n.endswith('.json')):
+                        continue
+                    try:
+                        r = str(p.relative_to(effective_root)).replace('\\', '/')
+                    except ValueError:
+                        continue
+                    if _is_skipped_rel(r):
+                        continue
+                    cfg_rels.append(r)
+            if self.vfs is not None:
+                try:
+                    for r in self.vfs.get_staged_files():
+                        r = str(r).replace('\\', '/')
+                        n = Path(r).name.lower()
+                        if n.startswith('tsconfig') and n.endswith('.json') and not _is_skipped_rel(r) and r not in cfg_rels:
+                            cfg_rels.append(r)
+                except Exception:
+                    pass
+
+            workspaces: List[Tuple[Path, str]] = []
+            for r in sorted(cfg_rels, key=lambda s: (len(Path(s).parts), s)):
+                content = self.vfs.read_file(r) if self.vfs is not None else None
+                if content is None:
+                    try:
+                        content = (Path(temp_dir) / r).read_text(encoding='utf-8')
                     except Exception:
                         continue
-
-            # 3. Генерируем идеальный tsconfig.json, читая его из VFS
-            tsconfig_data = {}
-            if self.vfs:
-                content = self.vfs.read_file('tsconfig.json')
-                if content:
-                    try:
-                        tsconfig_data = json.loads(content)
-                    except Exception:
-                        tsconfig_data = {}
-            if not tsconfig_data and effective_root and (Path(effective_root) / 'tsconfig.json').exists():
                 try:
-                    tsconfig_data = json.loads((Path(effective_root) / 'tsconfig.json').read_text(encoding='utf-8'))
-                except Exception:
-                    tsconfig_data = {}
-
-            compiler_options = tsconfig_data.get('compilerOptions', {})
-            compiler_options['noEmit'] = True
-            compiler_options['skipLibCheck'] = True
-            compiler_options['esModuleInterop'] = True
-            compiler_options['pretty'] = False
-
-            # TS7-compatible: keep a project-supplied moduleResolution only
-            # when it is not a legacy alias (node/node10/classic) removed in
-            # TypeScript 7.
-            _legacy_mr = {'node', 'node10', 'classic'}
-            if 'moduleResolution' in compiler_options:
-                try:
-                    _mr_val = str(
-                        compiler_options.get('moduleResolution', '')
-                    ).strip().lower()
-                except Exception:
-                    _mr_val = ''
-                if _mr_val in _legacy_mr:
-                    compiler_options.pop('moduleResolution', None)
-
-            # TS7 removed baseUrl — never emit it from the generated config.
-            compiler_options.pop('baseUrl', None)
-
-            if 'jsx' not in compiler_options:
-                compiler_options['jsx'] = 'react-jsx'
-
-            tsconfig_data['compilerOptions'] = compiler_options
-
-            # include — пути, реально записанные в temp_dir (относительные)
-            _include: List[str] = []
-            for rel_str in written_rel_paths:
-                try:
-                    _include.append(str(Path(rel_str)).replace('\\', '/'))
+                    data = json.loads(content)
                 except Exception:
                     continue
-            tsconfig_data['include'] = _include or ['./']
-
-            (Path(temp_dir) / 'tsconfig.json').write_text(
-                json.dumps(tsconfig_data, indent=2), encoding='utf-8'
-            )
-
-            # 4. Запускаем tsc через реальный node
-            base = self._resolve_tsc_invocation(temp_dir)
-            cmd: List[str] = []
-            if base:
-                cmd = list(base)
-            else:
-                _env_msg = (
-                    'TypeScript compiler not found. '
-                    'Please install Node.js and TypeScript (npm install -D typescript).'
-                )
-                return {
-                    'success': False,
-                    'results': [{'file_path': fp, 'success': False, 'stderr': _env_msg, 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
-                    'stderr': _env_msg,
-                    'stdout': '',
-                    'exit_code': -1,
-                    'error_kind': 'environment',
-                }
-
-            cmd.extend(['-p', 'tsconfig.json'])
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                cwd=temp_dir,
-                timeout=60,
-                encoding='utf-8',
-                errors='replace',
-            )
-
-            # 5. Парсим ошибки, нормализуя путь
-            individual_results = []
-            output = result.stdout + "\n" + result.stderr
-            _has_ts_diag = bool(re.search(r'error\s+TS\d+', output, re.I))
-            _config_only = (
-                self._is_config_only_ts_failure(output) if _has_ts_diag else False
-            )
-            _file_kind = None
-            if _has_ts_diag:
-                _file_kind = 'environment' if _config_only else 'type_error'
-
-            for code, fp in files:
-                # Derive the comparison key from the relative path actually
-                # written into temp_dir (absolute fp would never match tsc's
-                # relative diagnostic paths).
-                fp_norm = None
+                if not isinstance(data, dict):
+                    continue
+                # solution-style конфиг (references + files:[]) ничего не проверяет
+                if data.get('references') and not data.get('include') and data.get('files') == []:
+                    continue
+                co = data.get('compilerOptions')
+                if not isinstance(co, dict):
+                    co = {}
+                co['noEmit'] = True
+                co['skipLibCheck'] = True
+                co['pretty'] = False
+                data['compilerOptions'] = co
                 try:
-                    _rel_key = fp_to_rel.get(fp)
-                    if _rel_key:
-                        fp_norm = str(_rel_key).replace('\\', '/').lstrip('./')
+                    (Path(temp_dir) / r).write_text(json.dumps(data, indent=2), encoding='utf-8')
                 except Exception:
-                    fp_norm = None
-                if not fp_norm:
-                    fp_norm = str(fp).replace('\\', '/').lstrip('./')
-                _fp_basename = Path(fp_norm).name
-                file_errors = []
-                for line in output.splitlines():
-                    line_norm = line.replace('\\', '/').lstrip('./')
-                    if line_norm.startswith(fp_norm) or line_norm.startswith('.' + fp_norm):
-                        file_errors.append(line)
-                    elif _fp_basename and line_norm.startswith(_fp_basename + '('):
-                        file_errors.append(line)
+                    continue
+                workspaces.append((Path(temp_dir) / Path(r).parent, r))
 
-                if not file_errors:
-                    individual_results.append({
-                        'file_path': fp,
-                        'success': True,
-                        'stderr': '',
-                        'stdout': '',
-                        'exit_code': 0,
-                    })
-                else:
-                    _entry = {
-                        'file_path': fp,
-                        'success': False,
-                        'stderr': '\n'.join(file_errors),
-                        'stdout': '',
-                        'exit_code': 1,
-                    }
-                    if _file_kind:
-                        _entry['error_kind'] = _file_kind
-                    individual_results.append(_entry)
+            covered: set = set()
+            groups: List[Tuple[Path, str, List[str]]] = []
+            for cfg_root, cfg_rel in workspaces:
+                members = []
+                for rel in written:
+                    if rel in covered:
+                        continue
+                    try:
+                        Path(temp_dir) / rel
+                        (Path(temp_dir) / rel).relative_to(cfg_root)
+                    except Exception:
+                        continue
+                    members.append(rel)
+                    covered.add(rel)
+                if members:
+                    groups.append((cfg_root, cfg_rel, members))
 
-            # [TSX FIX] Unattributed compiler failure: tsc exited non-zero but
-            # no diagnostic line was attributable to any staged source file
-            # (e.g. TS5108/TS5102 tooling or tsconfig option diagnostics).
-            # Surface it explicitly as an environment failure instead of a
-            # silent success. Purely local: only replaces individual_results.
-            try:
-                _tsc_exit_code = getattr(result, 'returncode', 0)
-                if _tsc_exit_code not in (0, None) and files:
-                    _all_entries_ok = bool(individual_results) and all(
-                        isinstance(_r, dict) and _r.get('success') is True
-                        for _r in individual_results
+            leftover = [r for r in written if r not in covered]
+            if leftover:
+                co = {'noEmit': True, 'skipLibCheck': True, 'pretty': False,
+                      'allowJs': True, 'esModuleInterop': True}
+                if any(r.endswith(('.tsx', '.jsx')) for r in leftover):
+                    co['jsx'] = 'react-jsx'
+                try:
+                    (Path(temp_dir) / 'tsconfig.autogen.json').write_text(
+                        json.dumps({'compilerOptions': co, 'include': leftover}, indent=2),
+                        encoding='utf-8')
+                except Exception:
+                    pass
+                groups.append((Path(temp_dir), 'tsconfig.autogen.json', leftover))
+
+            # --- запуск tsc по каждому workspace ---
+            outputs: List[str] = []
+            env_failures: List[str] = []
+            for cfg_root, cfg_rel, members in groups:
+                base = self._find_tsc_for_workspace(temp_dir, cfg_root, effective_root)
+                if not base:
+                    env_failures.append(
+                        'TypeScript compiler not found. Install Node.js and TypeScript '
+                        '(npm install -D typescript).')
+                    continue
+                try:
+                    proc = subprocess.run(
+                        list(base) + ['-p', Path(cfg_rel).name],
+                        capture_output=True, text=True, encoding='utf-8', errors='replace',
+                        cwd=str(cfg_root), timeout=180,
                     )
-                    if _all_entries_ok:
-                        _unattributed_text = ''
-                        try:
-                            _unattributed_text = (
-                                output if isinstance(output, str) else ''
-                            )
-                        except Exception:
-                            _unattributed_text = ''
-                        if not _unattributed_text.strip():
-                            try:
-                                _out_chunks: List[str] = []
-                                for _chunk in (
-                                    getattr(result, 'stderr', ''),
-                                    getattr(result, 'stdout', ''),
-                                ):
-                                    if isinstance(_chunk, str):
-                                        _out_chunks.append(_chunk)
-                                    elif _chunk is not None:
-                                        _out_chunks.append(str(_chunk))
-                                _unattributed_text = "\n".join(_out_chunks)
-                            except Exception:
-                                _unattributed_text = ''
-                        _unattributed_text = _unattributed_text.strip()
-                        if not _unattributed_text:
-                            _unattributed_text = (
-                                'TypeScript check could not be attributed to '
-                                'any staged source file (tooling/environment '
-                                'issue, not a code error).'
-                            )
-                        _bounded_stderr = _unattributed_text[:500]
-                        _rebuilt_results: List[Dict] = []
-                        _seen_file_paths: set = set()
-                        for _code, _fp in files:
-                            try:
-                                _fp_key = str(_fp)
-                            except Exception:
-                                _fp_key = repr(_fp)
-                            if _fp_key in _seen_file_paths:
-                                continue
-                            _seen_file_paths.add(_fp_key)
-                            _rebuilt_results.append({
-                                'file_path': _fp,
-                                'success': False,
-                                'stderr': _bounded_stderr,
-                                'stdout': '',
-                                'exit_code': _tsc_exit_code,
-                                'error_kind': 'environment',
-                            })
-                        if _rebuilt_results:
-                            individual_results = _rebuilt_results
-                            logger.debug(
-                                "TSX: unattributed tsc failure (exit_code=%s) "
-                                "attributed to %d staged file(s) as environment",
-                                _tsc_exit_code,
-                                len(_rebuilt_results),
-                            )
-            except Exception as _attribution_err:
-                logger.debug(f"TSX env attribution skipped: {_attribution_err}")
-            overall_success = all(r['success'] for r in individual_results)
-            top: Dict = {
-                'success': overall_success,
-                'results': individual_results,
-                'stderr': output if not overall_success else '',
-                'stdout': '',
-                'exit_code': 0 if overall_success else 1,
-            }
-            if not overall_success:
-                if _config_only:
-                    top['error_kind'] = 'environment'
-                elif not _has_ts_diag:
-                    top['error_kind'] = 'environment'
-            return top
+                except subprocess.TimeoutExpired:
+                    env_failures.append(f'tsc timed out in {cfg_root}')
+                    continue
+                except Exception as e:
+                    env_failures.append(f'tsc launch failed in {cfg_root}: {e}')
+                    continue
+                out = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()
+                if out:
+                    outputs.append(out)
 
+            combined = '\n'.join(outputs)
+
+            def _norm(p) -> str:
+                s = str(p).replace('\\', '/')
+                while s.startswith('./'):
+                    s = s[2:]
+                return s
+
+            diag_re = re.compile(r'^(?P<path>.+)\((\d+),(\d+)\):\s*error\s+TS\d+:', re.I)
+            errs: Dict[str, List[str]] = {}
+            for line in combined.splitlines():
+                if not line.strip():
+                    continue
+                m = diag_re.match(line)
+                if not m:
+                    continue
+                raw = m.group('path')
+                p = _norm(raw)
+                try:
+                    if Path(raw).is_absolute():
+                        p = _norm(Path(raw).relative_to(temp_dir))
+                except Exception:
+                    pass
+                low = p.lower()
+                if low.endswith('.json') or '/node_modules/' in '/' + low:
+                    continue
+                errs.setdefault(p, []).append(line)
+
+            lower_index = {r.lower(): r for r in req_rel}
+            results: List[Dict] = []
+            seen: set = set()
+
+            if not errs and env_failures:
+                msg = '\n'.join(env_failures)[:2000]
+                return {'success': False,
+                        'results': [{'file_path': fp, 'success': False, 'stderr': msg,
+                                     'stdout': '', 'exit_code': -1, 'error_kind': 'environment'}
+                                    for _, fp in files],
+                        'stderr': msg, 'stdout': '', 'exit_code': -1, 'error_kind': 'environment'}
+
+            for rel, fp in req_rel.items():
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                e = errs.get(rel) or errs.get(lower_index.get(rel.lower(), rel)) or []
+                entry = {'file_path': fp, 'success': not e,
+                         'stderr': '\n'.join(e)[:4000], 'stdout': '',
+                         'exit_code': 1 if e else 0}
+                if e:
+                    entry['error_kind'] = 'type_error'
+                results.append(entry)
+
+            # любой файл с реальной диагностикой репортится, даже если его не передавали
+            for rel in sorted(errs):
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                results.append({'file_path': rel, 'success': False,
+                                'stderr': '\n'.join(errs[rel])[:4000], 'stdout': '',
+                                'exit_code': 1, 'error_kind': 'type_error'})
+
+            overall = all(r['success'] for r in results)
+            return {'success': overall, 'results': results,
+                    'stderr': combined if not overall else '', 'stdout': '',
+                    'exit_code': 0 if overall else 1}
         except Exception as e:
-            logger.error(f"React compilation error: {e}", exc_info=True)
-            return {
-                'success': False,
-                'results': [{'file_path': fp, 'success': False, 'stderr': str(e), 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
-                'stderr': str(e),
-                'stdout': '',
-                'exit_code': -1,
-                'error_kind': 'environment',
-            }
+            logger.error(f"JS/TS unified check error: {e}", exc_info=True)
+            return {'success': False,
+                    'results': [{'file_path': fp, 'success': False, 'stderr': str(e),
+                                 'exit_code': -1, 'error_kind': 'environment'} for _, fp in files],
+                    'stderr': str(e), 'stdout': '', 'exit_code': -1, 'error_kind': 'environment'}
         finally:
             if temp_dir and Path(temp_dir).exists():
                 shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def _compile_react_files(self, files: List[Tuple[str, str]], project_root: Optional[Path] = None) -> Dict:
+        """Совместимость: делегирует в единый путь."""
+        return self._compile_js_ts_unified(files, project_root)
